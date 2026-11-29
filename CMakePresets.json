@@ -58,7 +58,8 @@
       "architecture": "x64",
       "cacheVariables": {
         "TWOLINK_WARNINGS_AS_ERRORS": "ON",
-        "VCPKG_TARGET_TRIPLET": "x64-windows-static-md"
+        "VCPKG_TARGET_TRIPLET": "x64-windows-static",
+        "CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded$<$<CONFIG:Debug>:Debug>"
       },
       "condition": {
         "type": "equals",
@@ -92,6 +93,11 @@
       "name": "msvc",
       "configurePreset": "msvc",
       "configuration": "Debug"
+    },
+    {
+      "name": "msvc-release",
+      "configurePreset": "msvc",
+      "configuration": "Release"
     }
   ],
   "testPresets": [

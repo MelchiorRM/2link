@@ -3,7 +3,25 @@
 A step-by-step guide to pairing two real PCs on the same network (same Wi-Fi or
 switch) and chatting between them with the `2link` CLI (Phase 1, spec v0.1.4).
 
-## 1. Build `2link` on each PC
+## 1. Get `2link` on each PC
+
+### Download a prebuilt binary (no compiler needed)
+
+Every CI run on `main` publishes release builds as artifacts:
+`2link-windows-x64` (`2link.exe`, no runtime to install) and `2link-linux-x64`.
+Open the repository's **Actions** tab, pick the latest green **CI** run on
+`main`, and download the artifact from the bottom of the page. Or, with the
+GitHub CLI:
+
+```bash
+# Works in bash and PowerShell; use -n 2link-linux-x64 for the Linux build.
+gh run download -R MelchiorRM/2link -n 2link-windows-x64 $(gh run list -R MelchiorRM/2link -w CI -b main -s success -L 1 --json databaseId -q '.[0].databaseId')
+```
+
+Artifacts are kept for 90 days. On Linux, run `chmod +x 2link` after
+downloading (artifacts don't keep file permissions). Then skip to step 2.
+
+To build from source instead:
 
 ### Linux (native, not WSL)
 
@@ -21,7 +39,8 @@ listed in [`requirements.txt`](../requirements.txt) by hand first.
 
 ### Windows (native)
 
-Needs Visual Studio 2022 with the "Desktop development with C++" workload, and
+Needs Visual Studio 2022, or the smaller Build Tools for Visual Studio 2022 (no
+IDE), with the "Desktop development with C++" workload, and
 Git. In a **Developer PowerShell for VS 2022**:
 
 ```powershell
@@ -29,7 +48,7 @@ git clone https://github.com/microsoft/vcpkg $HOME\vcpkg; & $HOME\vcpkg\bootstra
 $env:VCPKG_ROOT = "$HOME\vcpkg"
 git clone git@github.com:MelchiorRM/2link.git; cd 2link
 cmake --preset msvc
-cmake --build --preset msvc --config Release
+cmake --build --preset msvc-release
 .\build\msvc\apps\cli\Release\2link.exe version
 ```
 
