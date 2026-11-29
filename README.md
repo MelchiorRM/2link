@@ -4,7 +4,7 @@ Two-PC secure messaging and file-transfer protocol: a custom application protoco
 a reusable C++20 networking core, and (later) a Qt 6 desktop app.
 
 Status: **Phase 1 complete** — discovery, TCP, Noise handshake, pairing and encrypted
-chat between two PCs (spec v0.1.4). Next: Phase 2, file transfer.
+chat between two PCs (spec v0.1.5). Next: Phase 2, file transfer.
 
 ## Build
 
@@ -52,14 +52,15 @@ With GCC, the same binary replays input files: `fuzz_frame_parser <files...>`.
 On each PC, once:
 
 ```bash
-2link id                      # creates this device's key; prints its device ID
+2link id --name office-pc     # creates this device's key; prints its ID and addresses
 ```
 
 Pair two PCs (both users must compare the 6-digit code and type `y`):
 
 ```bash
-2link pair --listen           # PC A: opens a 5-minute pairing window
-2link pair 192.168.1.20       # PC B: A's address
+2link pair --listen           # PC A: opens a 5-minute pairing window, shows its addresses
+2link pair                    # PC B: lists listening devices on the LAN to pick from
+2link pair 192.168.1.20       # ...or give A's address directly
 ```
 
 Then chat. Each side finds the other on the LAN, or use `--host`:
