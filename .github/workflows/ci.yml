@@ -16,6 +16,16 @@ jobs:
         run: cmake --build --preset ci -j
       - name: Test
         run: ctest --preset ci
+      - name: Build release CLI
+        run: |
+          cmake --preset release
+          cmake --build --preset release -j --target twolink_cli
+      - name: Upload 2link (Linux x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: 2link-linux-x64
+          path: build/release/apps/cli/2link
+          if-no-files-found: error
 
   windows:
     runs-on: windows-2022
@@ -28,6 +38,14 @@ jobs:
         run: cmake --build --preset msvc --parallel
       - name: Test
         run: ctest --preset msvc
+      - name: Build release CLI
+        run: cmake --build --preset msvc-release --parallel --target twolink_cli
+      - name: Upload 2link.exe (Windows x64)
+        uses: actions/upload-artifact@v4
+        with:
+          name: 2link-windows-x64
+          path: build/msvc/apps/cli/Release/2link.exe
+          if-no-files-found: error
 
   fuzz:
     runs-on: ubuntu-24.04
