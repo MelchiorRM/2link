@@ -58,10 +58,21 @@ std::uint16_t DiscoveryService::port() const {
   return ec ? 0 : ep.port();
 }
 
-void DiscoveryService::set_tcp_port(std::uint16_t tcp_port) {
-  self_.tcp_port = tcp_port;
+void DiscoveryService::encode_self() {
   std::vector<std::uint8_t> d;
   if (encode_announcement(self_, d) == AnnounceError::kOk) datagram_ = std::move(d);
+}
+
+void DiscoveryService::set_tcp_port(std::uint16_t tcp_port) {
+  self_.tcp_port = tcp_port;
+  encode_self();
+}
+
+void DiscoveryService::set_pairing_open(bool open) {
+  if (self_.pairing_open == open) return;
+  self_.pairing_open = open;
+  encode_self();
+  announce_now();
 }
 
 void DiscoveryService::announce_now() {
@@ -117,8 +128,12 @@ void DiscoveryService::on_receive(std::size_t n) {
   }
   if (a.device_id == self_.device_id) return;  // our own broadcast
   const auto now = Clock::now();
-  if (table_.update(a, sender_.address().to_string(), now) == DeviceTable::Update::kAdded &&
-      on_new_device_) {
+  if (table_.update(a, sender_.address().to_string(), now) != DeviceTable::Update::kAdded) return;
+  // A device that just started (e.g. `2link pair` looking for listeners)
+  // should not wait a full interval to see an open pairing window. Once per
+  // new device, and table admission is rate-limited (D4).
+  if (self_.pairing_open) send_announcement();
+  if (on_new_device_) {
     if (const auto d = table_.find(a.device_id, now)) on_new_device_(*d);
   }
 }

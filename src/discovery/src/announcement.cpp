@@ -53,6 +53,7 @@ AnnounceError encode_announcement(const Announcement& a, std::vector<std::uint8_
   std::array<std::uint8_t, 2> port{};
   store_be<std::uint16_t>(port, a.tcp_port);
   append_tlv(d, tag(AnnounceTag::kTcpPort), port);
+  if (a.pairing_open) append_tlv(d, tag(AnnounceTag::kPairingOpen), std::span<const std::uint8_t>{});
   if (d.size() > kMaxDatagramSize) return AnnounceError::kTooLarge;
   out = std::move(d);
   return AnnounceError::kOk;
@@ -96,6 +97,10 @@ AnnounceError decode_announcement(std::span<const std::uint8_t> datagram, Announ
             a.tcp_port = load_be<std::uint16_t>(v.first<2>());
             if (a.tcp_port == 0) return TlvVisit::kBadValue;
             have_port = true;
+            return TlvVisit::kAccepted;
+          case AnnounceTag::kPairingOpen:
+            if (!v.empty()) return TlvVisit::kBadValue;
+            a.pairing_open = true;
             return TlvVisit::kAccepted;
         }
         return TlvVisit::kUnknown;

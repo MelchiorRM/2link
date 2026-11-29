@@ -1,6 +1,6 @@
 #pragma once
 
-// Discovery announcements, spec v0.1.3 §8.1 (threat model D2, D3).
+// Discovery announcements, spec v0.1.5 §8.1 (threat model D2, D3).
 //
 //   magic "2LNK" | version: u8 = 1 | type: u8 = 0x01 (ANNOUNCE) | TLV list
 //
@@ -30,6 +30,7 @@ enum class AnnounceTag : std::uint8_t {
   kDeviceId = 0x10,
   kStaticPublicKey = 0x11,
   kTcpPort = 0x12,
+  kPairingOpen = 0x13,  // v0.1.5: empty value, present while a pairing window is open
 };
 
 struct Announcement {
@@ -37,6 +38,9 @@ struct Announcement {
   identity::DeviceId device_id{};
   crypto::PublicKey static_key{};
   std::uint16_t tcp_port = 0;
+  // A hint that the device accepts PAIR right now (§8.1). Unauthenticated, like
+  // everything here: it only decides which devices `2link pair` offers.
+  bool pairing_open = false;
 
   friend bool operator==(const Announcement&, const Announcement&) = default;
 };

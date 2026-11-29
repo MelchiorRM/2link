@@ -54,6 +54,8 @@ class DiscoveryService {
   // Announces now (e.g. after the TCP port changed).
   void announce_now();
   void set_tcp_port(std::uint16_t port);
+  // Advertises (or stops advertising) an open pairing window, and announces now.
+  void set_pairing_open(bool open);
   // Also announce to `target` (tests and unicast setups).
   void add_target(const asio::ip::udp::endpoint& target) { config_.targets.push_back(target); }
 
@@ -67,6 +69,7 @@ class DiscoveryService {
   void on_receive(std::size_t n);
   void schedule_announce();
   void send_announcement();
+  void encode_self();
 
   asio::io_context& io_;
   Announcement self_;
