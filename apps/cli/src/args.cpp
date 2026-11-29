@@ -31,7 +31,8 @@ commands:
   help                     show this help
 
 options:
-  --name <name>            device name shown to others (default: host name)
+  --name <name>            set the name shown to others; saved for later commands
+                           (default: host name)
   --port <n>               TCP port (default 47821)
   --discovery-port <n>     UDP discovery port (default 47820)
   --host <host>[:port]     chat: connect to this address instead of discovering it
