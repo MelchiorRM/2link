@@ -81,10 +81,14 @@ Discovery broadcasts may still not reach WSL; connect with `--host` (step 5).
 ## 3. Create an identity on each PC and find its address
 
 ```bash
-2link id                 # prints the device name and ID; add --name "office-pc" to choose a name
-ip -4 addr               # Linux: e.g. 192.168.1.20
-ipconfig                 # Windows: "IPv4 Address"
+2link id                     # prints the device name and ID
+2link id --name office-pc    # optional: choose a name (saved; default: the host name)
+ip -4 addr                   # Linux: e.g. 192.168.1.20
+ipconfig                     # Windows: "IPv4 Address"
 ```
+
+Give the two PCs different names before pairing: a paired device keeps the name
+it had when you paired, until you pair again.
 
 ## 4. Pair (once)
 
@@ -167,7 +171,8 @@ one side at the other directly:
 | Linux | `~/.local/share/2link` (or `$XDG_DATA_HOME/2link`) |
 | Windows | `%LOCALAPPDATA%\2link` |
 
-It holds the device key (`keys/`) and the trust store (`trust-store.bin`). Use
+It holds the device key (`keys/`), the trust store (`trust-store.bin`) and the
+name chosen with `--name` (`device-name`). Use
 `--data-dir` to keep a separate identity, for example to run two instances on
 one PC (each also needs its own `--port`). Deleting the directory gives the PC
 a new identity, and every peer must pair with it again.
