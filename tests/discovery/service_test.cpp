@@ -1,4 +1,4 @@
-// Discovery over loopback UDP, spec v0.1.3 §8 (threat model D1, D3), and the
+// Discovery over loopback UDP, spec v0.1.5 §8 (threat model D1, D3), and the
 // D1 integration check: a forged announcement never leads to trust.
 
 #include "twolink/discovery/service.hpp"
@@ -80,6 +80,26 @@ TEST_F(DiscoveryTest, TwoServicesFindEachOther) {
   ASSERT_EQ(new_on_a.size(), 1u);                   // reported once, not on every refresh
   run_until([] { return false; }, 300ms);
   EXPECT_EQ(new_on_a.size(), 1u);
+}
+
+TEST_F(DiscoveryTest, PairingWindowIsAdvertised) {  // v0.1.5
+  const StaticKeyPair ka = StaticKeyPair::generate();
+  const StaticKeyPair kb = StaticKeyPair::generate();
+  DiscoveryService a(io_, make_announcement("alpha", ka.public_key(), 1111), test_config());
+  DiscoveryService b(io_, make_announcement("beta", kb.public_key(), 2222), test_config());
+  ASSERT_FALSE(a.start());
+  ASSERT_FALSE(b.start());
+  b.add_target(loopback(a.port()));
+  const DeviceId idb = twolink::identity::device_id_from_key(kb.public_key());
+  auto open_on_a = [&] {
+    const auto d = a.table().find(idb, Clock::now());
+    return d ? std::optional<bool>(d->announcement.pairing_open) : std::nullopt;
+  };
+  ASSERT_TRUE(run_until([&] { return open_on_a() == false; }));
+  b.set_pairing_open(true);
+  ASSERT_TRUE(run_until([&] { return open_on_a() == true; }));
+  b.set_pairing_open(false);
+  ASSERT_TRUE(run_until([&] { return open_on_a() == false; }));
 }
 
 TEST_F(DiscoveryTest, GarbageDatagramsAreDropped) {  // D3

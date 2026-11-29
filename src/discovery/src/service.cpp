@@ -1,6 +1,9 @@
 #include "twolink/discovery/service.hpp"
 
+#include <algorithm>
 #include <utility>
+
+#include "twolink/discovery/interfaces.hpp"
 
 namespace twolink::discovery {
 
@@ -13,11 +16,7 @@ DiscoveryService::DiscoveryService(asio::io_context& io, Announcement self, Serv
       on_new_device_(std::move(on_new_device)),
       table_(config_.table, std::move(is_paired)),
       socket_(io),
-      timer_(io) {
-  if (config_.broadcast) {
-    config_.targets.emplace_back(asio::ip::address_v4::broadcast(), config_.listen_port);
-  }
-}
+      timer_(io) {}
 
 DiscoveryService::~DiscoveryService() {
   *alive_ = false;
@@ -59,10 +58,21 @@ std::uint16_t DiscoveryService::port() const {
   return ec ? 0 : ep.port();
 }
 
-void DiscoveryService::set_tcp_port(std::uint16_t tcp_port) {
-  self_.tcp_port = tcp_port;
+void DiscoveryService::encode_self() {
   std::vector<std::uint8_t> d;
   if (encode_announcement(self_, d) == AnnounceError::kOk) datagram_ = std::move(d);
+}
+
+void DiscoveryService::set_tcp_port(std::uint16_t tcp_port) {
+  self_.tcp_port = tcp_port;
+  encode_self();
+}
+
+void DiscoveryService::set_pairing_open(bool open) {
+  if (self_.pairing_open == open) return;
+  self_.pairing_open = open;
+  encode_self();
+  announce_now();
 }
 
 void DiscoveryService::announce_now() {
@@ -72,9 +82,20 @@ void DiscoveryService::announce_now() {
 void DiscoveryService::send_announcement() {
   // One shared buffer per round; fire and forget (UDP is lossy anyway).
   auto buf = std::make_shared<std::vector<std::uint8_t>>(datagram_);
-  for (const auto& target : config_.targets) {
+  auto send = [&](const asio::ip::udp::endpoint& target) {
     socket_.async_send_to(asio::buffer(*buf), target, [buf](const std::error_code&, std::size_t) {});
+  };
+  for (const auto& target : config_.targets) send(target);
+  if (!config_.broadcast) return;
+  // Interfaces come and go (Wi-Fi reconnects), so list them every round.
+  std::vector<asio::ip::address_v4> sent;
+  for (const LocalInterface& i : local_ipv4_interfaces()) {
+    const auto b = i.broadcast();
+    if (!b || std::find(sent.begin(), sent.end(), *b) != sent.end()) continue;
+    send({*b, config_.listen_port});
+    sent.push_back(*b);
   }
+  if (sent.empty()) send({asio::ip::address_v4::broadcast(), config_.listen_port});
 }
 
 void DiscoveryService::schedule_announce() {
@@ -107,8 +128,12 @@ void DiscoveryService::on_receive(std::size_t n) {
   }
   if (a.device_id == self_.device_id) return;  // our own broadcast
   const auto now = Clock::now();
-  if (table_.update(a, sender_.address().to_string(), now) == DeviceTable::Update::kAdded &&
-      on_new_device_) {
+  if (table_.update(a, sender_.address().to_string(), now) != DeviceTable::Update::kAdded) return;
+  // A device that just started (e.g. `2link pair` looking for listeners)
+  // should not wait a full interval to see an open pairing window. Once per
+  // new device, and table admission is rate-limited (D4).
+  if (self_.pairing_open) send_announcement();
+  if (on_new_device_) {
     if (const auto d = table_.find(a.device_id, now)) on_new_device_(*d);
   }
 }

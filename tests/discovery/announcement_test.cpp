@@ -1,4 +1,4 @@
-// Discovery announcements, spec v0.1.3 §8.1 (threat model D2, D3).
+// Discovery announcements, spec v0.1.5 §8.1 (threat model D2, D3).
 
 #include "twolink/discovery/announcement.hpp"
 
@@ -64,6 +64,28 @@ TEST(Announcement, LayoutMatchesSpec) {
   ASSERT_EQ(encode_announcement(b.a, d), AnnounceError::kOk);
   EXPECT_EQ(d, b.build());
   EXPECT_EQ(Bytes(d.begin(), d.begin() + 6), header());
+}
+
+TEST(Announcement, PairingOpenFlag) {  // v0.1.5
+  Announcement a = sample();
+  a.pairing_open = true;
+  Bytes d;
+  ASSERT_EQ(encode_announcement(a, d), AnnounceError::kOk);
+  Builder b;
+  b.a = a;
+  append_tlv(b.extra, 0x13, {});
+  EXPECT_EQ(d, b.build());  // empty PAIRING_OPEN after the required tags
+  Announcement got;
+  ASSERT_EQ(decode(d, &got), AnnounceError::kOk);
+  EXPECT_TRUE(got.pairing_open);
+  EXPECT_EQ(got, a);
+
+  // Absent: closed. A non-empty value is malformed.
+  ASSERT_EQ(decode(Builder{}.build(), &got), AnnounceError::kOk);
+  EXPECT_FALSE(got.pairing_open);
+  Builder bad;
+  append_tlv(bad.extra, 0x13, Bytes{1});
+  EXPECT_EQ(decode(bad.build()), AnnounceError::kBadTlv);
 }
 
 TEST(Announcement, MismatchedDeviceIdIsDropped) {  // D2

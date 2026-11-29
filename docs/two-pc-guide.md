@@ -1,7 +1,7 @@
 # Running 2Link on two PCs
 
 A step-by-step guide to pairing two real PCs on the same network (same Wi-Fi or
-switch) and chatting between them with the `2link` CLI (Phase 1, spec v0.1.4).
+switch) and chatting between them with the `2link` CLI (Phase 1, spec v0.1.5).
 
 ## 1. Get `2link` on each PC
 
@@ -78,14 +78,16 @@ Discovery broadcasts may still not reach WSL; connect with `--host` (step 5).
   sudo ufw allow 47821/tcp && sudo ufw allow 47820/udp
   ```
 
-## 3. Create an identity on each PC and find its address
+## 3. Create an identity on each PC
 
 ```bash
-2link id                     # prints the device name and ID
-2link id --name office-pc    # optional: choose a name (saved; default: the host name)
-ip -4 addr                   # Linux: e.g. 192.168.1.20
-ipconfig                     # Windows: "IPv4 Address"
+2link id --name office-pc    # choose a name (saved; default: the host name)
+2link id                     # prints the name, device ID and this PC's addresses
 ```
+
+`Address:` is what the other PC uses to reach this one (virtual adapters such as
+WSL or Hyper-V are left out). `ip -4 addr` (Linux) or `ipconfig` (Windows) show
+the same.
 
 Give the two PCs different names before pairing: a paired device keeps the name
 it had when you paired, until you pair again.
@@ -98,11 +100,17 @@ On **PC A**:
 2link pair --listen
 ```
 
-On **PC B**, with A's address:
+It prints the commands to run on the other PC, including A's addresses. On
+**PC B**:
 
 ```bash
-2link pair 192.168.1.20
+2link pair                 # lists devices with an open pairing window; pick A
+2link pair 192.168.1.20    # or give A's address directly
 ```
+
+`2link pair` without an address lists every device on the LAN that is running
+`pair --listen` (name, device ID, address). If it finds none, the network blocks
+broadcasts: use the address.
 
 Both screens show a code such as `551 146`. **Check that both screens show the
 same code**, then type `y` on each. Both print `Paired with "...".` A different
@@ -112,7 +120,7 @@ Check the result:
 
 ```bash
 2link peers              # each PC lists the other
-2link peers --scan       # also lists devices seen on the LAN, marked [paired]
+2link peers --scan       # also lists devices seen on the LAN: [paired], [pairing open]
 ```
 
 ## 5. Chat

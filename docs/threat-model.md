@@ -82,6 +82,7 @@ Status is `spec` (designed, not implemented) for all of v0.1.
 | D3 | Malformed or oversized datagram crashes the parser | T2 | 512-byte limit; strict TLV parsing; fuzzing | Fuzz target, unit tests |
 | D4 | Announcement flood exhausts memory or the device list | T6 | Device table capped at 128 entries, each expiring 15 s after its last announcement; when full, the oldest unpaired entry is evicted, so forged devices cannot push paired peers out; at most 8 announcements per source address per 5 s, with the source table capped at 256 (LRU). UDP sources can be spoofed, so a determined flood can still hide unpaired devices for a while | Unit tests with floods from many sources and from one |
 | D5 | Passive attacker learns device names and presence | T1 | Accepted: announcements are public by design | — |
+| D6 | Forged `PAIRING_OPEN` announcement lures the user into pairing with the attacker (spec v0.1.5) | T2 | The flag only selects what `2link pair` offers; the list shows name, device ID and address, and pairing still needs the SAS comparison. The real device's screen shows either no code or, if the attacker relays to it, a different one (H1), so the user rejects. Each new device triggers at most one extra announcement, sent to broadcast addresses, never to the (spoofable) source | Unit tests: flag encoding, flag propagation between services |
 
 ### 6.2 Handshake and pairing
 

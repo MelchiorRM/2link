@@ -79,6 +79,7 @@ design review, no automated test).
 | D3 | Fuzz the announcement parser; malformed TLV corpus; datagram > 512 bytes | Fuzz, unit | No crash; every malformed input dropped | 1 | done (`fuzz_announcement`) |
 | D4 | 10 000 announcements from distinct IDs and sources | Unit | Device table stays at its cap; memory bounded; old entries expire | 1 | done |
 | D5 | — | — | Accepted risk | — | n/a |
+| D6 | Forged or real `PAIRING_OPEN`: encoding, malformed value, propagation, cleared when the window closes | Unit | Flag round-trips; non-empty value dropped; other service sees it set and cleared | 1 | done (spec v0.1.5) |
 
 ### 4.2 Handshake and pairing
 

@@ -22,9 +22,10 @@ std::string usage() {
   return R"(usage: 2link <command> [options]
 
 commands:
-  id                       show this device's identity (created on first run)
+  id                       show this device's name, ID and addresses
   pair --listen            open a 5-minute pairing window and wait for a device
-  pair <host>[:port]       pair with a device that is listening
+  pair                     pair with a listening device found on the LAN
+  pair <host>[:port]       pair with the listening device at this address
   peers [--scan]           list paired devices; --scan also lists devices on the LAN
   chat <peer>              chat with a paired device (name or device ID prefix)
   version                  show the version
@@ -125,12 +126,14 @@ std::variant<Command, std::string> parse_args(std::span<const std::string_view> 
       if (auto e = expect_positional(0)) return "pair --listen takes no host";
       cmd.kind = Command::Kind::kPairListen;
     } else {
-      if (auto e = expect_positional(1)) return "usage: 2link pair --listen | 2link pair <host>[:port]";
-      if (!parse_host_port(positional[0], cmd.options.port)) {
-        return "invalid address: " + std::string(positional[0]);
-      }
+      if (positional.size() > 1) return "usage: 2link pair --listen | 2link pair [<host>[:port]]";
       cmd.kind = Command::Kind::kPairConnect;
-      cmd.target = std::string(positional[0]);
+      if (!positional.empty()) {  // none: pick a listening device found on the LAN
+        if (!parse_host_port(positional[0], cmd.options.port)) {
+          return "invalid address: " + std::string(positional[0]);
+        }
+        cmd.target = std::string(positional[0]);
+      }
     }
   } else if (verb == "peers") {
     if (auto e = expect_positional(0)) return *e;
