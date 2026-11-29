@@ -16,6 +16,7 @@
 #include "twolink/crypto/keys.hpp"
 #include "twolink/discovery/service.hpp"
 #include "twolink/handshake/payload.hpp"
+#include "twolink/identity/device_name.hpp"
 #include "twolink/identity/identity.hpp"
 #include "twolink/identity/keystore.hpp"
 #include "twolink/identity/trust_store.hpp"
@@ -92,13 +93,23 @@ std::unique_ptr<Local> open_local(const Options& opts, std::ostream& err) {
     return nullptr;
   }
 
+  // Device name: --name (saved for later commands), else the saved name, else
+  // the host name.
+  const auto name_file = local->data_dir / "device-name";
   if (opts.name) {
     if (!handshake::is_valid_device_name(*opts.name)) {
       err << "error: --name must be 1 to 64 bytes of UTF-8\n";
       return nullptr;
     }
     local->name = *opts.name;
-  } else {
+    if (identity::save_device_name(name_file, local->name) != identity::DeviceNameStatus::kOk) {
+      err << "warning: cannot save the device name in " << name_file.string() << "\n";
+    }
+  } else if (const auto st = identity::load_device_name(name_file, local->name);
+             st != identity::DeviceNameStatus::kOk) {
+    if (st != identity::DeviceNameStatus::kNotFound) {
+      err << "warning: ignoring the unreadable device name in " << name_file.string() << "\n";
+    }
     local->name = sanitize_device_name(asio::ip::host_name());
   }
   return local;
@@ -309,12 +320,15 @@ int cmd_pair_listen(const Options& opts, std::ostream& out, std::ostream& err) {
     out << "The pairing window closed." << std::endl;
     s.finish(kExitFailed);
   });
+  bool paired = false;
   s.on_established = [&](const transport::PeerInfo& p) {
     if (!p.paired) return;
+    paired = true;
     out << "Paired with \"" << printable(p.name) << "\" (" << label(p.device_id) << ")." << std::endl;
     s.finish(kExitOk, 300ms);
   };
   s.on_closed = [&](const transport::ClosedInfo& c) {
+    if (paired) return;        // the link closing while we exit is not a failure
     if (!c.device_id) return;  // refused before the handshake finished: nothing to tell
     out << "Pairing attempt failed: " << reason_text(c) << std::endl;
   };
@@ -340,12 +354,15 @@ int cmd_pair_connect(const std::string& target, const Options& opts, std::ostrea
   if (!ep) return kExitFailed;
 
   out << "Connecting to " << hp->host << ":" << ep->port() << "..." << std::endl;
+  bool paired = false;
   s.on_established = [&](const transport::PeerInfo& p) {
     if (!p.paired) return;
+    paired = true;
     out << "Paired with \"" << printable(p.name) << "\" (" << label(p.device_id) << ")." << std::endl;
     s.finish(kExitOk, 300ms);
   };
   s.on_closed = [&](const transport::ClosedInfo& c) {
+    if (paired) return;  // the link closing while we exit is not a failure
     out << "Pairing failed: " << reason_text(c) << std::endl;
     if (!c.device_id) {
       out << "(Is \"2link pair --listen\" running on the other device?)" << std::endl;

@@ -10,6 +10,7 @@ add_executable(twolink_tests
   deps/sodium_test.cpp
   framing/frame_test.cpp
   identity/device_id_test.cpp
+  identity/device_name_test.cpp
   identity/identity_test.cpp
   identity/keystore_test.cpp
   identity/trust_store_test.cpp
@@ -41,5 +42,9 @@ add_test(NAME Cli.IdCreatesIdentity
   COMMAND twolink_cli id --name ctest --data-dir ${CMAKE_CURRENT_BINARY_DIR}/cli-data)
 set_tests_properties(Cli.IdCreatesIdentity PROPERTIES
   PASS_REGULAR_EXPRESSION "Device ID:   [0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]-[0-9a-f][0-9a-f][0-9a-f][0-9a-f]")  # CMake regex: no {n}
+add_test(NAME Cli.NameIsSaved
+  COMMAND twolink_cli id --data-dir ${CMAKE_CURRENT_BINARY_DIR}/cli-data)
+set_tests_properties(Cli.NameIsSaved PROPERTIES
+  DEPENDS Cli.IdCreatesIdentity PASS_REGULAR_EXPRESSION "Device name: ctest")
 add_test(NAME Cli.UnknownCommandFails COMMAND twolink_cli bogus)
 set_tests_properties(Cli.UnknownCommandFails PROPERTIES WILL_FAIL TRUE)
