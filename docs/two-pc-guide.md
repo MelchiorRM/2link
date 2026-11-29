@@ -7,6 +7,12 @@ switch) and chatting between them with the `2link` CLI (Phase 1, spec v0.1.5).
 
 ### Download a prebuilt binary (no compiler needed)
 
+Released versions: the
+[Releases page](https://github.com/MelchiorRM/2link/releases) has `2link.exe`
+(Windows x64) and `2link` (Linux x64) for each version, kept permanently.
+
+Latest `main`:
+
 Every CI run on `main` publishes release builds as artifacts:
 `2link-windows-x64` (`2link.exe`, no runtime to install) and `2link-linux-x64`.
 Open the repository's **Actions** tab, pick the latest green **CI** run on
