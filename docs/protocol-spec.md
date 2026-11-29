@@ -1,4 +1,4 @@
-# 2Link Protocol Specification v0.1.4
+# 2Link Protocol Specification v0.1.5
 
 Status: **frozen** (2026-11-27). Applies to protocol version `1` (V1: LAN, direct
 TCP). The Noise library proof-of-concept confirmed sections 4 and 5
@@ -12,6 +12,9 @@ v0.1.3 (2026-11-27) states two rules the v0.1 text left implicit: the responder'
 `ROLE` (section 6.4) and that `CLOSE` after a receive error is still sent (section 7.1).
 v0.1.4 (2026-11-28) adds key confirmation to IK reconnection (section 4.8): a replayed
 IK message 1 could otherwise make the responder treat an attacker as a connected peer.
+v0.1.5 (2026-11-29) changes discovery only (section 8.1): announcements go to each
+interface's broadcast address, and an optional `PAIRING_OPEN` tag marks devices with
+an open pairing window. Receivers of v0.1.4 ignore the tag (it is not critical).
 
 Key words MUST, MUST NOT, SHOULD and MAY are used as in RFC 2119.
 
@@ -562,7 +565,11 @@ and unauthenticated, so anyone on the LAN can forge them.
 
 ### 8.1 Announcement
 
-Sent by UDP broadcast to port `DISCOVERY_PORT` on startup and every 5 s.
+Sent by UDP to port `DISCOVERY_PORT` on startup and every 5 s, to the directed
+broadcast address of every up, non-loopback IPv4 interface (for example
+`192.168.1.255` on `192.168.1.20/24`). A sender with no such interface uses
+`255.255.255.255`. (A limited broadcast leaves through one interface only, often a
+virtual adapter, so it is not enough on hosts with several interfaces.)
 
 ```
 magic: "2LNK" (4 bytes) | version: u8 = 1 | type: u8 = 0x01 (ANNOUNCE) | TLV list
@@ -576,6 +583,7 @@ The TLV list uses the encoding of section 4.3:
 | `0x10` | `DEVICE_ID` | 32 bytes | Required |
 | `0x11` | `STATIC_PUBLIC_KEY` | 32 bytes | Required |
 | `0x12` | `TCP_PORT` | u16 | Required |
+| `0x13` | `PAIRING_OPEN` | empty | Optional (v0.1.5): present while the device's pairing window is open (section 4.6) |
 
 - The whole datagram MUST be at most 512 bytes.
 - A receiver MUST drop announcements with a bad magic, version, type or TLV list
@@ -584,6 +592,11 @@ The TLV list uses the encoding of section 4.3:
 - A device whose key is in the trust store is shown as *paired*, but is only trusted
   once an IK handshake against the pinned key succeeds.
 - Every other device is shown as *unverified* until paired with XX.
+- `PAIRING_OPEN` is a hint for choosing whom to pair with, and is as unauthenticated
+  as the rest of the announcement. A `PAIRING_OPEN` with a non-empty value is a
+  malformed TLV list. A device whose window is open SHOULD also announce when it adds
+  a new device to its table, so a device that just started sees it without waiting a
+  full interval.
 
 mDNS may replace UDP broadcast in a later version.
 
