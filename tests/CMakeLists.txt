@@ -25,6 +25,7 @@ add_executable(twolink_tests
   transport/node_test.cpp
   discovery/announcement_test.cpp
   discovery/device_table_test.cpp
+  discovery/interfaces_test.cpp
   discovery/service_test.cpp
   cli/cli_test.cpp
   integration/integration_test.cpp
