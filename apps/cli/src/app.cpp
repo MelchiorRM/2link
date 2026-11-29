@@ -309,12 +309,15 @@ int cmd_pair_listen(const Options& opts, std::ostream& out, std::ostream& err) {
     out << "The pairing window closed." << std::endl;
     s.finish(kExitFailed);
   });
+  bool paired = false;
   s.on_established = [&](const transport::PeerInfo& p) {
     if (!p.paired) return;
+    paired = true;
     out << "Paired with \"" << printable(p.name) << "\" (" << label(p.device_id) << ")." << std::endl;
     s.finish(kExitOk, 300ms);
   };
   s.on_closed = [&](const transport::ClosedInfo& c) {
+    if (paired) return;        // the link closing while we exit is not a failure
     if (!c.device_id) return;  // refused before the handshake finished: nothing to tell
     out << "Pairing attempt failed: " << reason_text(c) << std::endl;
   };
@@ -340,12 +343,15 @@ int cmd_pair_connect(const std::string& target, const Options& opts, std::ostrea
   if (!ep) return kExitFailed;
 
   out << "Connecting to " << hp->host << ":" << ep->port() << "..." << std::endl;
+  bool paired = false;
   s.on_established = [&](const transport::PeerInfo& p) {
     if (!p.paired) return;
+    paired = true;
     out << "Paired with \"" << printable(p.name) << "\" (" << label(p.device_id) << ")." << std::endl;
     s.finish(kExitOk, 300ms);
   };
   s.on_closed = [&](const transport::ClosedInfo& c) {
+    if (paired) return;  // the link closing while we exit is not a failure
     out << "Pairing failed: " << reason_text(c) << std::endl;
     if (!c.device_id) {
       out << "(Is \"2link pair --listen\" running on the other device?)" << std::endl;
