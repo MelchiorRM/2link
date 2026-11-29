@@ -1,6 +1,6 @@
 #pragma once
 
-// UDP discovery on Asio, spec v0.1.3 §8.1: announce this device every
+// UDP discovery on Asio, spec v0.1.5 §8.1: announce this device every
 // kAnnounceInterval and record valid announcements from others in a
 // DeviceTable. Never connects to anything and never changes trust.
 //
@@ -24,7 +24,8 @@ namespace twolink::discovery {
 struct ServiceConfig {
   asio::ip::address bind_address = asio::ip::address_v4::any();
   std::uint16_t listen_port = kDiscoveryPort;
-  // Announce to the IPv4 broadcast address on listen_port (§8.1)...
+  // Announce on listen_port to the broadcast address of every IPv4 interface,
+  // or to 255.255.255.255 when none is found (§8.1)...
   bool broadcast = true;
   // ...and to these endpoints (tests, unicast setups).
   std::vector<asio::ip::udp::endpoint> targets;
