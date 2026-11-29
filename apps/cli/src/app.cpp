@@ -1,5 +1,6 @@
 #include "app.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <functional>
@@ -8,12 +9,15 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include <asio.hpp>
 
 #include "peers.hpp"
 #include "twolink/core/version.hpp"
 #include "twolink/crypto/keys.hpp"
+#include "twolink/discovery/interfaces.hpp"
 #include "twolink/discovery/service.hpp"
 #include "twolink/handshake/payload.hpp"
 #include "twolink/identity/device_name.hpp"
@@ -289,6 +293,21 @@ class Session {
 
 // --- commands -------------------------------------------------------------------------
 
+// Addresses another device can use to reach this one: physical interfaces, or
+// every interface when there is no physical one.
+std::vector<discovery::LocalInterface> reachable_interfaces() {
+  auto all = discovery::local_ipv4_interfaces();
+  std::vector<discovery::LocalInterface> physical;
+  for (const auto& i : all) {
+    if (!i.is_virtual) physical.push_back(i);
+  }
+  return physical.empty() ? all : physical;
+}
+
+std::string with_port(const asio::ip::address_v4& a, std::uint16_t port) {
+  return port == kDefaultPort ? a.to_string() : a.to_string() + ":" + std::to_string(port);
+}
+
 int cmd_id(const Options& opts, std::ostream& out, std::ostream& err) {
   auto local = open_local(opts, err);
   if (!local) return kExitFailed;
@@ -298,6 +317,11 @@ int cmd_id(const Options& opts, std::ostream& out, std::ostream& err) {
       << "Full ID:     " << identity::to_hex(local->id->device_id) << "\n"
       << "Data:        " << local->data_dir.string() << "\n"
       << "Paired:      " << local->trust->peers().size() << " device(s)\n";
+  const auto ifaces = reachable_interfaces();
+  for (std::size_t n = 0; n < ifaces.size(); ++n) {
+    out << (n == 0 ? "Address:     " : "             ") << ifaces[n].address.to_string() << "  ("
+        << printable(ifaces[n].name) << ")\n";
+  }
   return kExitOk;
 }
 
@@ -308,11 +332,26 @@ int cmd_pair_listen(const Options& opts, std::ostream& out, std::ostream& err) {
   if (!s.listen()) return kExitFailed;
   s.start_discovery(s.node().port());
   s.node().open_pairing_window();
+  if (s.discovery()) s.discovery()->set_pairing_open(true);
   out << "Pairing window open for 5 minutes on TCP port " << s.node().port() << ".\n"
       << "This device: \"" << local->name << "\" (" << label(local->id->device_id) << ")\n"
-      << "On the other device run:  2link pair <this computer's address>\n"
-      << "Press Enter on an empty line to cancel.\n"
-      << std::flush;
+      << "On the other device run:\n";
+  // Command and note columns, aligned.
+  std::vector<std::pair<std::string, std::string>> hints;
+  if (s.discovery()) hints.emplace_back("2link pair", "finds this device on the network");
+  const auto ifaces = reachable_interfaces();
+  if (ifaces.empty()) hints.emplace_back("2link pair <this computer's address>", "");
+  for (const auto& i : ifaces) {
+    hints.emplace_back("2link pair " + with_port(i.address, s.node().port()), printable(i.name));
+  }
+  std::size_t width = 0;
+  for (const auto& h : hints) width = std::max(width, h.first.size());
+  for (const auto& [cmd, note] : hints) {
+    out << "  " << cmd;
+    if (!note.empty()) out << std::string(width - cmd.size() + 2, ' ') << "(" << note << ")";
+    out << "\n";
+  }
+  out << "Press Enter on an empty line to cancel.\n" << std::flush;
 
   asio::steady_timer window(s.io(), connection::kPairWindow);
   window.async_wait([&](const std::error_code& ec) {
@@ -344,16 +383,40 @@ int cmd_pair_listen(const Options& opts, std::ostream& out, std::ostream& err) {
   return s.run();
 }
 
+const char* status_tag(discovery::DeviceStatus status) {
+  switch (status) {
+    case discovery::DeviceStatus::kPaired: return "paired";
+    case discovery::DeviceStatus::kUnverified: return "unverified";
+    case discovery::DeviceStatus::kUnverifiedNameClash:
+      return "unverified - WARNING: uses the name of a paired device";
+  }
+  return "unverified";
+}
+
+// Devices announcing an open pairing window (§8.1), in table order.
+std::vector<discovery::DiscoveredDevice> ready_to_pair(const discovery::DiscoveryService& d) {
+  std::vector<discovery::DiscoveredDevice> result;
+  for (auto& dev : d.table().devices(discovery::Clock::now())) {
+    if (dev.announcement.pairing_open) result.push_back(std::move(dev));
+  }
+  return result;
+}
+
+// `pair` without an address waits this long for listeners: at least kMin to
+// collect several, at most kMax (one announcement interval plus margin).
+constexpr auto kPairScanMin = 1500ms;
+constexpr auto kPairScanMax = 6s;
+
 int cmd_pair_connect(const std::string& target, const Options& opts, std::ostream& out,
                      std::ostream& err) {
   auto local = open_local(opts, err);
   if (!local) return kExitFailed;
-  const auto hp = parse_host_port(target, kDefaultPort);
+  if (target.empty() && opts.no_discovery) {
+    err << "error: 'pair' without an address needs discovery; give the address instead\n";
+    return kExitFailed;
+  }
   Session s(*local, opts, out, err);
-  const auto ep = s.resolve(*hp);
-  if (!ep) return kExitFailed;
 
-  out << "Connecting to " << hp->host << ":" << ep->port() << "..." << std::endl;
   bool paired = false;
   s.on_established = [&](const transport::PeerInfo& p) {
     if (!p.paired) return;
@@ -369,8 +432,106 @@ int cmd_pair_connect(const std::string& target, const Options& opts, std::ostrea
     }
     s.finish(kExitFailed);
   };
-  s.on_line = [](std::optional<std::string>) {};
-  s.node().pair(*ep);
+  auto connect = [&](const asio::ip::tcp::endpoint& ep, const std::string& shown) {
+    out << "Connecting to " << shown << "..." << std::endl;
+    s.on_line = [](std::optional<std::string>) {};
+    s.node().pair(ep);
+  };
+
+  asio::steady_timer poll(s.io());
+  std::vector<discovery::DiscoveredDevice> offered;
+  std::function<void()> scan;
+  const auto pick = [&](std::size_t index) {
+    const auto& d = offered[index];
+    std::error_code ec;
+    const auto addr = asio::ip::make_address(d.address, ec);
+    if (ec) {
+      out << "Pairing failed: bad address " << printable(d.address) << std::endl;
+      s.finish(kExitFailed);
+      return;
+    }
+    connect({addr, d.announcement.tcp_port}, d.address + ":" + std::to_string(d.announcement.tcp_port));
+  };
+
+  if (!target.empty()) {
+    const auto hp = parse_host_port(target, kDefaultPort);
+    const auto ep = s.resolve(*hp);
+    if (!ep) return kExitFailed;
+    connect(*ep, hp->host + ":" + std::to_string(ep->port()));
+  } else {
+    s.start_discovery(opts.port);
+    if (!s.discovery()) return kExitFailed;
+    out << "Looking for devices with an open pairing window (2link pair --listen)...\n"
+        << "Press Enter to cancel." << std::endl;
+    s.on_line = [&](std::optional<std::string>) {
+      out << "Cancelled." << std::endl;
+      s.finish(kExitFailed);
+    };
+    const auto started = std::chrono::steady_clock::now();
+    scan = [&] {
+      offered = ready_to_pair(*s.discovery());
+      const auto elapsed = std::chrono::steady_clock::now() - started;
+      if (elapsed < (offered.empty() ? std::chrono::steady_clock::duration(kPairScanMax)
+                                     : std::chrono::steady_clock::duration(kPairScanMin))) {
+        poll.expires_after(250ms);
+        poll.async_wait([&](const std::error_code& ec) {
+          if (!ec) scan();
+        });
+        return;
+      }
+      if (offered.empty()) {
+        out << "No device with an open pairing window was found.\n"
+            << "Run \"2link pair --listen\" on the other device and try again, or give its\n"
+            << "address: 2link pair <address>   (\"2link id\" on that device shows it)" << std::endl;
+        s.finish(kExitFailed);
+        return;
+      }
+      out << "Devices ready to pair:\n";
+      for (std::size_t n = 0; n < offered.size(); ++n) {
+        const auto& d = offered[n];
+        out << "  " << (n + 1) << ") \"" << printable(d.announcement.device_name) << "\"  "
+            << label(d.announcement.device_id) << "  " << printable(d.address) << "  ["
+            << status_tag(discovery::classify(d.announcement, *local->trust)) << "]\n";
+      }
+      if (offered.size() == 1) {
+        out << "Pair with it? [Y/n] " << std::flush;
+      } else {
+        out << "Pair with which device? [1-" << offered.size() << ", Enter to cancel] " << std::flush;
+      }
+      s.on_line = [&](std::optional<std::string> line) {
+        const std::string answer = line.value_or("");
+        if (offered.size() == 1) {
+          if (line && (answer.empty() || answer == "y" || answer == "Y" || answer == "yes")) {
+            pick(0);
+          } else {
+            out << "Cancelled." << std::endl;
+            s.finish(kExitFailed);
+          }
+          return;
+        }
+        if (!line || answer.empty()) {
+          out << "Cancelled." << std::endl;
+          s.finish(kExitFailed);
+          return;
+        }
+        std::size_t choice = 0;
+        for (const char c : answer) {
+          if (c < '0' || c > '9' || choice > offered.size()) {
+            choice = 0;
+            break;
+          }
+          choice = choice * 10 + static_cast<std::size_t>(c - '0');
+        }
+        if (choice == 0 || choice > offered.size()) {
+          out << "Type a number from 1 to " << offered.size() << ", or press Enter to cancel: "
+              << std::flush;
+          return;
+        }
+        pick(choice - 1);
+      };
+    };
+    scan();
+  }
   read_stdin(s.io(), [&](std::optional<std::string> line) { s.on_input(std::move(line)); });
   return s.run();
 }
@@ -409,13 +570,10 @@ int cmd_peers(const Options& opts, std::ostream& out, std::ostream& err) {
   }
   out << "Devices on the LAN:\n";
   for (const auto& d : found) {
-    const auto status = discovery::classify(d.announcement, *local->trust);
-    const char* tag = status == discovery::DeviceStatus::kPaired ? "paired"
-                      : status == discovery::DeviceStatus::kUnverified
-                          ? "unverified"
-                          : "unverified - WARNING: uses the name of a paired device";
     out << "  " << label(d.announcement.device_id) << "  " << printable(d.announcement.device_name)
-        << "  " << d.address << ":" << d.announcement.tcp_port << "  [" << tag << "]\n";
+        << "  " << d.address << ":" << d.announcement.tcp_port << "  ["
+        << status_tag(discovery::classify(d.announcement, *local->trust))
+        << (d.announcement.pairing_open ? ", pairing open" : "") << "]\n";
   }
   return kExitOk;
 }

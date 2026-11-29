@@ -44,6 +44,9 @@ TEST(CliArgs, Commands) {
   const Command pc = ok({"pair", "192.168.1.5:5000"});
   EXPECT_EQ(pc.kind, Kind::kPairConnect);
   EXPECT_EQ(pc.target, "192.168.1.5:5000");
+  const Command scan_pair = ok({"pair"});  // pick a listener found on the LAN
+  EXPECT_EQ(scan_pair.kind, Kind::kPairConnect);
+  EXPECT_TRUE(scan_pair.target.empty());
   EXPECT_EQ(ok({"peers"}).kind, Kind::kPeers);
   EXPECT_TRUE(ok({"peers", "--scan"}).options.scan);
   const Command chat = ok({"chat", "laptop", "--host", "10.0.0.2"});
@@ -71,7 +74,7 @@ TEST(CliArgs, Errors) {
   EXPECT_TRUE(fails({"id", "--port", "0"}));
   EXPECT_TRUE(fails({"id", "--port", "70000"}));
   EXPECT_TRUE(fails({"id", "--port", "12x"}));
-  EXPECT_TRUE(fails({"pair"}));
+  EXPECT_TRUE(fails({"pair", "a", "b"}));
   EXPECT_TRUE(fails({"pair", "--listen", "host"}));
   EXPECT_TRUE(fails({"pair", "host:"}));
   EXPECT_TRUE(fails({"chat"}));

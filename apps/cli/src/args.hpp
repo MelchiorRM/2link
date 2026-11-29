@@ -28,7 +28,7 @@ struct Options {
 struct Command {
   enum class Kind : std::uint8_t { kHelp, kVersion, kId, kPairListen, kPairConnect, kPeers, kChat };
   Kind kind = Kind::kHelp;
-  std::string target;  // pair: host[:port]; chat: peer
+  std::string target;  // pair: host[:port], empty to pick from the LAN; chat: peer
   Options options;
 };
 
