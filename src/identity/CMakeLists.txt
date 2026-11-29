@@ -1,5 +1,6 @@
 add_library(twolink_identity
   src/device_id.cpp
+  src/device_name.cpp
   src/identity.cpp
   src/keystore_common.cpp
   src/trust_store.cpp)
