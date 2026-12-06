@@ -20,3 +20,5 @@ twolink_fuzz_target(fuzz_handshake_payload handshake_payload_fuzz.cpp corpus_pay
   FuzzCorpus.HandshakePayload twolink::handshake)
 twolink_fuzz_target(fuzz_announcement announcement_fuzz.cpp corpus_announce
   FuzzCorpus.Announcement twolink::discovery twolink::crypto)
+twolink_fuzz_target(fuzz_transfer_payload transfer_payload_fuzz.cpp corpus_transfer
+  FuzzCorpus.TransferPayload twolink::transfer twolink::core)
