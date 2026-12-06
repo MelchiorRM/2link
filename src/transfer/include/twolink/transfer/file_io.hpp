@@ -1,0 +1,114 @@
+#pragma once
+
+// Disk side of a transfer (spec v0.2 §3.3.6; threat model F1, F2, F4, F8).
+//
+// Receiver: IncomingFile writes chunks into an exclusively created, owner-only
+// temporary file in the download directory, then finish() gives it its final
+// name without ever replacing an existing file. The temporary file is deleted
+// if the transfer does not finish.
+//
+// Sender: SourceFile reads chunks of the offered file; hash_file() computes
+// the leaf hashes and root for the offer.
+
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "twolink/transfer/hash.hpp"
+#include "twolink/transfer/payloads.hpp"
+
+namespace twolink::transfer {
+
+enum class FileError : std::uint8_t {
+  kOk,
+  kNotFound,       // source missing
+  kNotRegular,     // source is a directory, device, ...
+  kTooManyNames,   // every "name (n)" up to 9999 exists
+  kIoError,
+};
+
+[[nodiscard]] std::string_view to_string(FileError error) noexcept;
+
+// Free space kept in reserve when deciding whether an offer fits (§3.3.2 step 4).
+inline constexpr std::uint64_t kSpaceMargin = 64ull << 20;
+
+// Creates the download directory if needed.
+[[nodiscard]] FileError ensure_download_dir(const std::filesystem::path& dir);
+
+// True if `size` plus kSpaceMargin fits in the free space of dir. False if the
+// free space cannot be read.
+[[nodiscard]] bool fits_free_space(const std::filesystem::path& dir, std::uint64_t size);
+
+// ".2link-<transfer id hex>.part"
+[[nodiscard]] std::string temp_file_name(const TransferId& id);
+
+class IncomingFile {
+ public:
+  // Creates dir/temp_file_name(id) exclusively, readable only by the user.
+  [[nodiscard]] static std::optional<IncomingFile> create(const std::filesystem::path& dir,
+                                                          const TransferId& id,
+                                                          FileError& error);
+
+  IncomingFile(IncomingFile&&) noexcept;
+  IncomingFile& operator=(IncomingFile&&) noexcept;
+  IncomingFile(const IncomingFile&) = delete;
+  IncomingFile& operator=(const IncomingFile&) = delete;
+  ~IncomingFile();  // discard() unless finished
+
+  [[nodiscard]] FileError write_at(std::uint64_t offset, std::span<const std::uint8_t> data);
+
+  // Flushes to disk, drops the owner-only mode for 0666 masked by the umask
+  // (never executable), marks the file as downloaded on Windows, and renames it
+  // to dir/local_name, or "local_name (n)" if that exists. local_name must come
+  // from local_file_name(). On success final_path is set and the file is no
+  // longer owned by this object.
+  [[nodiscard]] FileError finish(std::string_view local_name, std::filesystem::path& final_path);
+
+  // Closes and deletes the temporary file. Idempotent.
+  void discard() noexcept;
+
+  [[nodiscard]] const std::filesystem::path& temp_path() const noexcept;
+
+ private:
+  struct Impl;
+  explicit IncomingFile(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+class SourceFile {
+ public:
+  [[nodiscard]] static std::optional<SourceFile> open(const std::filesystem::path& path,
+                                                      FileError& error);
+
+  SourceFile(SourceFile&&) noexcept;
+  SourceFile& operator=(SourceFile&&) noexcept;
+  SourceFile(const SourceFile&) = delete;
+  SourceFile& operator=(const SourceFile&) = delete;
+  ~SourceFile();
+
+  // Size when opened.
+  [[nodiscard]] std::uint64_t size() const noexcept;
+  // Reads exactly out.size() bytes at offset; kIoError on a short read (the
+  // file shrank) or a read error.
+  [[nodiscard]] FileError read_at(std::uint64_t offset, std::span<std::uint8_t> out);
+
+ private:
+  struct Impl;
+  explicit SourceFile(std::unique_ptr<Impl> impl);
+  std::unique_ptr<Impl> impl_;
+};
+
+struct FileHashes {
+  std::vector<Hash> leaves;
+  Hash root{};
+};
+
+// Reads the whole file chunk by chunk and hashes it (§3.3.3).
+[[nodiscard]] std::optional<FileHashes> hash_file(SourceFile& file, FileError& error);
+
+}  // namespace twolink::transfer
