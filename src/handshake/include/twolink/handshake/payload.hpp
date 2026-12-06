@@ -22,6 +22,7 @@ enum class Tag : std::uint8_t {
   kDeviceName = 0x01,
   kRole = 0x02,
   kFeatures = 0x03,
+  kTcpPort = 0x04,  // v0.2
 };
 
 inline constexpr std::uint8_t kCriticalTagBit = 0x80;
@@ -34,6 +35,7 @@ struct HandshakePayload {
   std::string device_name;  // UTF-8, 1..64 bytes
   ConnectionRole role = ConnectionRole::kPrimary;
   std::optional<std::uint32_t> features;  // v0.1 senders send 0 or omit it
+  std::optional<std::uint16_t> tcp_port;  // v0.2: where this device accepts connections
 
   friend bool operator==(const HandshakePayload&, const HandshakePayload&) = default;
 };
@@ -47,6 +49,7 @@ enum class PayloadError : std::uint8_t {
   kBadDeviceName,     // empty, longer than 64 bytes, or not UTF-8
   kBadRole,           // len != 1 or value not 0/1
   kBadFeatures,       // len != 4
+  kBadTcpPort,        // len != 2 or 0
 };
 
 [[nodiscard]] std::string_view to_string(PayloadError error) noexcept;

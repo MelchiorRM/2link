@@ -83,7 +83,7 @@ TEST(Payload, OrderOfTagsDoesNotMatter) {
 }
 
 TEST(Payload, UnknownOptionalTagIsIgnored) {  // H7
-  for (int tag : {0x00, 0x04, 0x7F}) {
+  for (int tag : {0x00, 0x05, 0x7F}) {
     Bytes b = minimal();
     tlv(b, static_cast<std::uint8_t>(tag), str("future"));
     HandshakePayload got;
@@ -148,6 +148,22 @@ TEST(Payload, MalformedValuesAreFatal) {
   EXPECT_EQ(decode(with(0x02, {0, 0})), PayloadError::kBadRole);
   EXPECT_EQ(decode(with(0x02, {})), PayloadError::kBadRole);
   EXPECT_EQ(decode(with(0x03, {0, 0, 0})), PayloadError::kBadFeatures);
+  EXPECT_EQ(decode(with(0x04, {0x01})), PayloadError::kBadTcpPort);
+  EXPECT_EQ(decode(with(0x04, {0, 0})), PayloadError::kBadTcpPort);
+  EXPECT_EQ(decode(with(0x04, {0, 0, 1})), PayloadError::kBadTcpPort);
+}
+
+TEST(Payload, TcpPortRoundTrip) {  // v0.2
+  twolink::handshake::HandshakePayload p{"pc", twolink::handshake::ConnectionRole::kPrimary, 1u, 47821};
+  Bytes enc;
+  ASSERT_EQ(twolink::handshake::encode_payload(p, enc), PayloadError::kOk);
+  twolink::handshake::HandshakePayload back;
+  ASSERT_EQ(twolink::handshake::decode_payload(enc, back), PayloadError::kOk);
+  EXPECT_EQ(back, p);
+  p.tcp_port = 0;
+  Bytes bad;
+  EXPECT_EQ(twolink::handshake::encode_payload(p, bad), PayloadError::kBadTcpPort);
+  EXPECT_TRUE(bad.empty());
 }
 
 // --- SAS (§4.5) ---------------------------------------------------------------

@@ -19,6 +19,7 @@ std::string_view to_string(PayloadError error) noexcept {
     case PayloadError::kBadDeviceName: return "invalid DEVICE_NAME";
     case PayloadError::kBadRole: return "invalid ROLE";
     case PayloadError::kBadFeatures: return "invalid FEATURES";
+    case PayloadError::kBadTcpPort: return "invalid TCP_PORT";
   }
   return "unknown";
 }
@@ -41,6 +42,12 @@ PayloadError encode_payload(const HandshakePayload& payload, std::vector<std::ui
     std::array<std::uint8_t, 4> f{};
     store_be<std::uint32_t>(f, *payload.features);
     append_tlv(out, static_cast<std::uint8_t>(Tag::kFeatures), f);
+  }
+  if (payload.tcp_port) {
+    if (*payload.tcp_port == 0) return PayloadError::kBadTcpPort;
+    std::array<std::uint8_t, 2> p{};
+    store_be<std::uint16_t>(p, *payload.tcp_port);
+    append_tlv(out, static_cast<std::uint8_t>(Tag::kTcpPort), p);
   }
   return PayloadError::kOk;
 }
@@ -77,6 +84,13 @@ PayloadError decode_payload(std::span<const std::uint8_t> input, HandshakePayloa
           return TlvVisit::kBadValue;
         }
         result.features = load_be<std::uint32_t>(value.first<4>());
+        return TlvVisit::kAccepted;
+      case Tag::kTcpPort:
+        if (value.size() != 2 || load_be<std::uint16_t>(value.first<2>()) == 0) {
+          bad = PayloadError::kBadTcpPort;
+          return TlvVisit::kBadValue;
+        }
+        result.tcp_port = load_be<std::uint16_t>(value.first<2>());
         return TlvVisit::kAccepted;
     }
     return TlvVisit::kUnknown;
