@@ -6,7 +6,8 @@ sections 4 and 5 (`docs/noise-poc-results.md`).
 
 v0.2 (Phase 2) defines file transfer: the payloads of the transfer frames, a new
 `HASH_LIST` frame, the Merkle tree over BLAKE3 chunk hashes, how received files are
-written (section 3.3), the `FILE_TRANSFER` feature bit (section 4.3), transfer timers
+written (section 3.3), the `FILE_TRANSFER` feature bit and `TCP_PORT` tag (section
+4.3) with the bulk connection's address (section 6.4), transfer timers
 and limits (sections 6.5, 6.6) and transfer reason codes (section 7.3). Frames,
 handshake, session and discovery are unchanged, so v0.2 and v0.1 peers still pair
 and chat; a v0.2 peer does not offer files to a v0.1 peer.
@@ -420,6 +421,7 @@ tag: u8 | len: u16 | value: [len] u8     (repeated)
 | `0x01` | `DEVICE_NAME` | UTF-8, 1..64 bytes | Required |
 | `0x02` | `ROLE` | u8: `0` primary, `1` bulk | Required |
 | `0x03` | `FEATURES` | u32 bitmask | Optional; absent means `0` |
+| `0x04` | `TCP_PORT` | u16, not `0` | Optional (v0.2): the port on which the device accepts connections |
 
 `FEATURES` bits (v0.2). Unknown bits MUST be ignored.
 
@@ -692,6 +694,10 @@ V1 uses up to two TCP connections per paired peer:
   the connection whose initiator has the lexicographically lower `device_id` is
   kept; the other is closed with `DUPLICATE_CONNECTION`.
 - Closing the primary connection closes the bulk connection.
+- To open a bulk connection, a device connects to the peer's IP address on the
+  primary connection, at the peer's `TCP_PORT` (section 4.3). Without one it uses
+  the port the primary connection was made to, if it initiated the primary, or else
+  the port from discovery (section 8.1).
 
 ### 6.5 Timers
 
@@ -900,6 +906,12 @@ mDNS may replace UDP broadcast in a later version.
 - **`FILE_TRANSFER` feature bit (2026-12-06).** v0.1 peers (release v0.1.0) accept a
   bulk connection but silently drop transfer frames, so an offer to them would just
   time out. They already ignore `FEATURES` values, so the bit costs nothing.
+- **`TCP_PORT` in the handshake (2026-12-06).** Found while wiring transfers into
+  the node: the sender opens the bulk connection, but when the peer initiated the
+  primary connection the sender only knows its ephemeral source port. Discovery
+  carries the listening port, but discovery can be off (`--no-discovery`). The new
+  optional tag gives the port inside the authenticated handshake; v0.1 peers ignore
+  it.
 - **No resume in Phase 2 (2026-12-06).** A lost bulk connection fails its transfers
   and deletes partial files; Phase 3 adds `TRANSFER_RESUME` and keeps them.
 - **Transfer reason codes from `0x0100` (2026-12-06),** separate from connection
