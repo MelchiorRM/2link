@@ -1,8 +1,15 @@
-# 2Link Protocol Specification v0.1.5
+# 2Link Protocol Specification v0.2
 
-Status: **frozen** (2026-11-27). Applies to protocol version `1` (V1: LAN, direct
-TCP). The Noise library proof-of-concept confirmed sections 4 and 5
-(`docs/noise-poc-results.md`). Changes from here on go into v0.2.
+Status: **draft** (2026-12-06). Applies to protocol version `1` (V1: LAN, direct
+TCP). v0.1 was frozen on 2026-11-27; the Noise library proof-of-concept confirmed
+sections 4 and 5 (`docs/noise-poc-results.md`).
+
+v0.2 (Phase 2) defines file transfer: the payloads of the transfer frames, a new
+`HASH_LIST` frame, the Merkle tree over BLAKE3 chunk hashes, how received files are
+written (section 3.3), the `FILE_TRANSFER` feature bit (section 4.3), transfer timers
+and limits (sections 6.5, 6.6) and transfer reason codes (section 7.3). Frames,
+handshake, session and discovery are unchanged, so v0.2 and v0.1 peers still pair
+and chat; a v0.2 peer does not offer files to a v0.1 peer.
 
 v0.1.1 (2026-11-27) is an erratum to v0.1: encrypted frames are limited to the Noise
 message size of 65 535 bytes (section 2.1, section 11). Nothing else changes.
@@ -83,7 +90,7 @@ Every byte on a 2Link TCP connection belongs to a frame. A frame is a fixed
 
 `MAX_PAYLOAD` is the Noise limit on any message, handshake or transport. Larger
 application units are split across several frames: a 256 KiB file chunk, the unit
-of hashing and resume, travels as several `CHUNK_DATA` frames (Phase 2 spec).
+of hashing and resume, travels as several `CHUNK_DATA` frames (section 3.3.4).
 
 ### 2.2 Streams
 
@@ -149,19 +156,25 @@ until the persistent message format replaces it.
 
 ### 3.3 Transfer (stream >= 2)
 
-| Value | Name | Enc | Payload |
-|-------|------|-----|---------|
-| `0x20` | `TRANSFER_OFFER` | yes | Manifest, defined in Phase 2 spec |
-| `0x21` | `TRANSFER_ACCEPT` | yes | Phase 2 |
-| `0x22` | `TRANSFER_REJECT` | yes | Phase 2 |
-| `0x23` | `CHUNK_REQUEST` | yes | Phase 2 |
-| `0x24` | `CHUNK_DATA` | yes | Phase 2 |
-| `0x25` | `CHUNK_ACK` | yes | Phase 2 |
-| `0x26` | `TRANSFER_CANCEL` | yes | Phase 2 |
-| `0x27` | `TRANSFER_COMPLETE` | yes | Phase 2 |
-| `0x28` | `TRANSFER_RESUME` | yes | Phase 3 |
+| Value | Name | Enc | Sent by | Payload |
+|-------|------|-----|---------|---------|
+| `0x20` | `TRANSFER_OFFER` | yes | sender | TLV list, section 3.3.2 |
+| `0x21` | `TRANSFER_ACCEPT` | yes | receiver | empty |
+| `0x22` | `TRANSFER_REJECT` | yes | receiver | `reason: u16` (section 7.3) |
+| `0x23` | `CHUNK_REQUEST` | yes | receiver | `index: u32` |
+| `0x24` | `CHUNK_DATA` | yes | sender | `index: u32, offset: u32, data: [length - 16 - 8] u8` |
+| `0x25` | `CHUNK_ACK` | yes | receiver | `index: u32` |
+| `0x26` | `TRANSFER_CANCEL` | yes | either | `reason: u16` (section 7.3) |
+| `0x27` | `TRANSFER_COMPLETE` | yes | receiver | empty |
+| `0x28` | `TRANSFER_RESUME` | yes | — | Phase 3; invalid in v0.2 |
+| `0x29` | `HASH_LIST` | yes | sender | `first_index: u32, hashes: [32 * n] u8` (v0.2) |
 
-**File acceptance.** Payload formats come in Phase 2, but these rules are fixed now:
+The **sender** is the side that sent the `TRANSFER_OFFER`; the other side is the
+**receiver**. Either peer can be the sender of some transfers and the receiver of
+others at the same time. A frame sent by the wrong side, a payload of the wrong
+length, or a fixed-size payload with trailing bytes is fatal (`PROTOCOL_ERROR`).
+
+**File acceptance.**
 
 - A transfer starts only after the receiving user explicitly accepts its
   `TRANSFER_OFFER`. V1 has no automatic acceptance.
@@ -171,7 +184,186 @@ until the persistent message format replaces it.
   without execute permission, and on Windows SHOULD carry the "downloaded from
   another computer" zone marker (Mark of the Web).
 
-Value `0x00` and all unlisted values are invalid in v0.1.
+Value `0x00` and all unlisted values are invalid in v0.2.
+
+#### 3.3.1 Overview
+
+One file is one transfer, and one transfer is one stream. Transfers run on the bulk
+connection (section 6.4); the sender opens one with IK if none exists. A peer that
+did not announce `FEATURES` bit `FILE_TRANSFER` on its primary connection (section
+4.3) MUST NOT be sent a `TRANSFER_OFFER`, and a bulk connection is not opened to it.
+
+```
+sender                                   receiver
+  | TRANSFER_OFFER (name, size, root) ---->|  user decides
+  |<---------------------- TRANSFER_ACCEPT |  (or TRANSFER_REJECT: done)
+  | HASH_LIST ... ------------------------>|  rebuilds the tree, checks root
+  |<--------------------- CHUNK_REQUEST i  |  at most 8 outstanding
+  | CHUNK_DATA i, offset 0 --------------->|
+  | CHUNK_DATA i, offset 65 511 ---------->|  ... until the chunk is complete
+  |<------------------------- CHUNK_ACK i  |  chunk hash verified and written
+  |               ...                      |
+  |<-------------------- TRANSFER_COMPLETE |  file verified and renamed
+```
+
+**Stream IDs.** The sender picks a new `stream_id` for each offer: even values
+(2, 4, ...) if it initiated the bulk connection, odd values (3, 5, ...) if it
+accepted it, so the two peers never pick the same one. Each side's IDs MUST increase
+on a connection (gaps are allowed) and are never reused. On receiving a frame:
+
+- `TRANSFER_OFFER` on a peer-parity ID above every ID the peer has used opens a
+  transfer. On any other ID it is fatal.
+- Another frame on a stream that is open belongs to that transfer.
+- Another frame on a stream that existed but has ended is discarded (section 3.3.5).
+- Another frame on a stream that never existed is fatal.
+
+Either side MAY send `TRANSFER_CANCEL` at any point; it ends the transfer. Phase 2
+transfers do not survive the loss of the bulk connection: every transfer on it fails
+and the receiver deletes its partial file. Resuming is Phase 3 (`TRANSFER_RESUME`).
+
+#### 3.3.2 Offer
+
+`TRANSFER_OFFER` carries a TLV list with the encoding and criticality rules of
+section 4.3:
+
+| Tag | Name | Value | Rule |
+|-----|------|-------|------|
+| `0x01` | `TRANSFER_ID` | 16 bytes, random (CSPRNG) | Required. Identifies the transfer across connections (Phase 3). |
+| `0x02` | `FILE_NAME` | UTF-8, 1..255 bytes | Required. Rules below. |
+| `0x03` | `FILE_SIZE` | u64 | Required. Exact size in bytes; `0` is allowed. |
+| `0x04` | `CHUNK_SIZE` | u32 | Required. MUST be `CHUNK_SIZE` (262 144). |
+| `0x05` | `ROOT_HASH` | 32 bytes | Required. Merkle root of the file, section 3.3.3. |
+
+`FILE_NAME` is the final component of the sender's path, never a path. It MUST be
+valid UTF-8 and MUST NOT be `.` or `..`, nor contain `/`, `\`, or a control character
+(U+0000–U+001F, U+007F). A name that breaks these rules is a malformed TLV list
+(fatal). A valid name can still be unsafe on the receiver's system; section 3.3.6
+says how the receiver maps it to a local file name.
+
+`chunk_count = ceil(FILE_SIZE / CHUNK_SIZE)`. Chunk `i` covers bytes
+`[i * CHUNK_SIZE, min((i + 1) * CHUNK_SIZE, FILE_SIZE))`; every chunk is full
+except possibly the last.
+
+The receiver decides in this order:
+
+1. A `TRANSFER_ID` already used by another transfer from this peer: fatal.
+2. Over a per-peer quota (section 6.6): `TRANSFER_REJECT` with `TRANSFER_LIMIT`.
+3. `FILE_SIZE` above the receiver's maximum: `TRANSFER_REJECT` with `FILE_TOO_LARGE`.
+   Receivers MUST have a maximum; the default is `MAX_FILE_SIZE` (64 GiB).
+4. `FILE_SIZE` plus a margin above the free space in the download directory:
+   `TRANSFER_REJECT` with `INSUFFICIENT_SPACE`.
+5. Otherwise the offer is shown to the user, who accepts or rejects it
+   (`TRANSFER_DECLINED`). Without a decision within `OFFER_TIMEOUT` (300 s) the
+   receiver rejects it with `TRANSFER_TIMEOUT`.
+
+Steps 1–4 happen before the user is asked and before anything is written to disk.
+An accepted offer that would exceed the limit on concurrent transfers stays queued
+until a transfer ends; `TRANSFER_ACCEPT` is sent then.
+
+#### 3.3.3 Hashing
+
+Chunks are hashed with BLAKE3 (32-byte output) into a Merkle tree, with the leaf and
+node prefixes of RFC 6962 so that a leaf can never be confused with an inner node:
+
+```
+leaf(i)       = BLAKE3(0x00 || chunk i)
+MTH([])       = BLAKE3("")                        (empty file)
+MTH([l])      = l
+MTH(L[0..n))  = BLAKE3(0x01 || MTH(L[0..k)) || MTH(L[k..n)))
+                where k is the largest power of two smaller than n
+ROOT_HASH     = MTH(leaf(0), ..., leaf(chunk_count - 1))
+```
+
+`ROOT_HASH` travels in the encrypted, authenticated offer, so it is as trustworthy
+as the paired peer; the tree alone proves nothing about who made it.
+
+After `TRANSFER_ACCEPT`, the sender sends the leaf hashes in order in `HASH_LIST`
+frames, without waiting for requests:
+
+- `first_index` MUST equal the number of leaf hashes sent so far on this transfer.
+- Each frame carries `n` hashes, `1 <= n <= 2 047` (at most 65 508 bytes of
+  plaintext), and the total MUST NOT exceed `chunk_count`.
+- The receiver keeps them, and once it has all `chunk_count` hashes computes the
+  root. If it differs from `ROOT_HASH`, it cancels with `HASH_MISMATCH`.
+- An empty file has no `HASH_LIST` frames; its list is complete at acceptance.
+
+The receiver sends no `CHUNK_REQUEST` before the root has been verified.
+
+#### 3.3.4 Chunks
+
+- The receiver requests chunks with `CHUNK_REQUEST`, in any order, with at most
+  `MAX_INFLIGHT_CHUNKS` (8) outstanding per transfer. A request is outstanding until
+  its chunk has been completely received.
+- The sender MUST treat as fatal (`PROTOCOL_ERROR`): an `index` not below
+  `chunk_count`; a request for a chunk that is outstanding or already acknowledged;
+  a 9th outstanding request (counting requests it has not finished sending); more
+  than `CHUNK_RETRY_LIMIT` repeat requests for one chunk.
+- The sender answers requests in the order received. A chunk travels as consecutive
+  `CHUNK_DATA` frames on its stream, with no other chunk of the same transfer in
+  between. `offset` is the position of `data` inside the chunk: `0` in the first
+  frame, then the end of the previous frame. Every frame carries at least one byte,
+  and at most `MAX_CHUNK_DATA` (65 511) bytes. The chunk is complete when
+  `offset + len(data)` equals its length.
+- The receiver MUST treat as fatal: `CHUNK_DATA` for a chunk that is not the
+  oldest outstanding request, an `offset` other than the expected one, empty `data`,
+  or data past the chunk's length. Data is never buffered beyond the chunk being
+  received.
+- A complete chunk is hashed. If `leaf(i)` matches, the receiver writes it and sends
+  `CHUNK_ACK`. If not, it discards the chunk and MAY request it again, up to
+  `CHUNK_RETRY_LIMIT` (2) times; after that it cancels with `HASH_MISMATCH`.
+- The sender re-hashes every chunk it reads from disk before sending it. If the hash
+  no longer matches its leaf hash, the file changed after the offer: it cancels with
+  `SOURCE_CHANGED` instead of sending the chunk.
+- `CHUNK_ACK` for a chunk that was not completely sent, or acknowledged twice, is
+  fatal.
+
+Because a peer can only have requested chunks in flight, a receiver bounds its memory
+per transfer to one chunk being received, and a sender to one chunk being sent plus
+the queue of at most 8 requests.
+
+#### 3.3.5 End of a transfer
+
+- When every chunk is acknowledged, the receiver finishes the file (section 3.3.6)
+  and sends `TRANSFER_COMPLETE`. If finishing fails, it cancels with `IO_ERROR`
+  instead.
+- `TRANSFER_COMPLETE` before every chunk has been acknowledged is fatal.
+- `TRANSFER_CANCEL` and `TRANSFER_REJECT` carry a reason from section 7.3. A reason
+  not listed there is shown as `CANCELLED`, not treated as an error.
+- A transfer ends when `TRANSFER_REJECT`, `TRANSFER_CANCEL` or `TRANSFER_COMPLETE` is
+  sent or received. A side that receives one sends nothing more on that stream.
+  Frames that arrive for a stream after it ended locally (they were in flight) are
+  discarded.
+- Either side cancels with `TRANSFER_TIMEOUT` when it has been waiting
+  `TRANSFER_STALL_TIMEOUT` (60 s) for the next frame of an accepted transfer, so a
+  stalled peer does not hold a transfer slot forever.
+- The sender SHOULD cancel an offer that has had no answer after `OFFER_TIMEOUT`
+  plus 30 s.
+
+#### 3.3.6 Writing received files
+
+These rules are local, but they protect the receiver (threat model F1, F2, F4, F8)
+and are MUST unless marked otherwise:
+
+- Files are written only inside the download directory chosen by the user. Each is
+  first written to a temporary file there, created exclusively (never opening an
+  existing file), readable only by the user, and named so that it cannot clash with
+  a final name (for example `.2link-<TRANSFER_ID hex>.part`).
+- On cancellation, rejection or a lost connection, the temporary file is deleted.
+- When the last chunk is acknowledged, the receiver SHOULD flush the file to disk,
+  then renames it to its final name without replacing any existing file.
+- The final name comes from `FILE_NAME`: characters the local file system does not
+  allow (on Windows `< > : " | ? *`) become `_`; trailing dots and spaces are
+  removed; a name equal to a reserved device name (`CON`, `PRN`, `AUX`, `NUL`,
+  `COM1`–`COM9`, `LPT1`–`LPT9`, with or without an extension, any case) gets a `_`
+  prefix; a name left empty becomes `file`; a name longer than the file system
+  allows is shortened, keeping the extension. Receivers apply the Windows rules on
+  every platform, so a name means the same file on both.
+- If that name exists, ` (1)`, ` (2)`, ... is inserted before the extension until it
+  does not. An existing file is never overwritten.
+- The final file has no execute permission (on POSIX, mode `0666` masked by the
+  umask). On Windows the receiver SHOULD attach a `Zone.Identifier` stream with
+  `ZoneId=3`.
+- The receiver never opens, previews or executes the file.
 
 ## 4. Identity, handshake and pairing
 
@@ -227,7 +419,16 @@ tag: u8 | len: u16 | value: [len] u8     (repeated)
 |-----|------|-------|------|
 | `0x01` | `DEVICE_NAME` | UTF-8, 1..64 bytes | Required |
 | `0x02` | `ROLE` | u8: `0` primary, `1` bulk | Required |
-| `0x03` | `FEATURES` | u32 bitmask, `0` in v0.1 | Optional |
+| `0x03` | `FEATURES` | u32 bitmask | Optional; absent means `0` |
+
+`FEATURES` bits (v0.2). Unknown bits MUST be ignored.
+
+| Bit | Name | Meaning |
+|-----|------|---------|
+| `0x00000001` | `FILE_TRANSFER` | The device implements file transfer (section 3.3). |
+
+A peer that sends `FILE_TRANSFER` on its primary connection MUST also send it on
+its bulk connection.
 
 **Criticality.** The high bit of the tag (`0x80`) marks a **critical** field:
 
@@ -480,7 +681,7 @@ V1 uses up to two TCP connections per paired peer:
 | Handshake | XX (pairing) or IK | IK only |
 | `ROLE` | `0` | `1` |
 | Streams | 0 (control), 1 (messaging) | 0 (`PING`, `PONG`, `REKEY`, `CLOSE` only), transfer streams |
-| Opened | First | Only while a primary connection to the same `device_id` is `ESTABLISHED` |
+| Opened | First | Only while a primary connection to the same `device_id` is `ESTABLISHED`; by the first side to offer a file (section 3.3.1) |
 
 - Each connection runs its own handshake and has its own keys and `conn_id`.
 - The initiator's `ROLE` decides the connection role. The responder sends the same
@@ -503,19 +704,23 @@ V1 uses up to two TCP connections per paired peer:
 | `KEEPALIVE_INTERVAL` | 15 s | Send `PING` after this long without sending |
 | `IDLE_TIMEOUT` | 45 s | Close (`TIMEOUT`) after this long without receiving |
 | `CLOSE_LINGER` | 1 s | Maximum drain time in `CLOSING` |
+| `OFFER_TIMEOUT` | 300 s | Unanswered offer rejected (`TRANSFER_TIMEOUT`), section 3.3.2 |
+| `TRANSFER_STALL_TIMEOUT` | 60 s | Accepted transfer with no progress cancelled (`TRANSFER_TIMEOUT`), section 3.3.5 |
 
 ### 6.6 Per-peer resource limits
 
 Every limit below applies **per paired peer** (`device_id`), on top of global
-limits, so one peer cannot exhaust resources needed for others. Values are v0.1
-defaults and are finalized in the Phase 2 (transfer) and Phase 7 (messaging) specs.
+limits, so one peer cannot exhaust resources needed for others. The transfer limits
+are final in v0.2 and count transfers the peer sends to us; the messaging values are
+v0.1 defaults, finalized in the Phase 7 spec.
 
 | Resource | Default limit | On excess |
 |----------|---------------|-----------|
-| Transfer offers awaiting a user decision | 8 | New offer rejected (`TRANSFER_REJECT`) |
-| Concurrent accepted transfers | 4 | New offer rejected |
-| In-flight chunks per transfer (requested, not yet received) | 8 (2 MiB) | Receiver does not request more |
+| Transfer offers awaiting a user decision | 8 | New offer rejected (`TRANSFER_LIMIT`) |
+| Concurrent accepted transfers | 4 | Accepted offers wait for a free slot (section 3.3.2) |
+| In-flight chunks per transfer (requested, not yet received) | `MAX_INFLIGHT_CHUNKS` = 8 (2 MiB) | Receiver does not request more; a 9th request is fatal at the sender |
 | Unrequested `CHUNK_DATA` | 0 | Fatal (`PROTOCOL_ERROR`) |
+| File size | `MAX_FILE_SIZE` = 64 GiB (receiver setting) | Offer rejected (`FILE_TOO_LARGE`) |
 | Message size | 60 KiB (61 440 bytes) of text, so a message fits one frame with room for metadata | Fatal (`PROTOCOL_ERROR`) |
 | Incoming message rate | 50 per second | Back-pressure: the receiver stops reading the socket |
 | Stored offline messages for the peer | 10 000 or 64 MiB | Oldest undelivered kept; sender told to retry (Phase 7) |
@@ -557,6 +762,28 @@ buffering.
 | `0x000D` | `DUPLICATE_CONNECTION` | Losing side of a simultaneous connect |
 | `0x000E` | `INVALID_STREAM` | Frame type not valid on its stream or connection role |
 | `0x000F` | `INTERNAL_ERROR` | Local failure |
+
+### 7.3 Transfer reason codes
+
+`TRANSFER_REJECT` and `TRANSFER_CANCEL` (section 3.3) end one transfer, not the
+connection. Their `reason` is one of:
+
+| Code | Name | Sent by | Meaning |
+|------|------|---------|---------|
+| `0x0100` | `CANCELLED` | either | The user cancelled, or the program is exiting |
+| `0x0101` | `TRANSFER_DECLINED` | receiver | The user rejected the offer |
+| `0x0102` | `TRANSFER_LIMIT` | receiver | Too many pending or active transfers from this peer |
+| `0x0103` | `FILE_TOO_LARGE` | receiver | Above the receiver's maximum file size |
+| `0x0104` | `INSUFFICIENT_SPACE` | receiver | Not enough free disk space |
+| `0x0105` | `TRANSFER_TIMEOUT` | either | `OFFER_TIMEOUT` or `TRANSFER_STALL_TIMEOUT` expired |
+| `0x0106` | `HASH_MISMATCH` | receiver | Hash list does not match `ROOT_HASH`, or a chunk failed verification too often |
+| `0x0107` | `SOURCE_CHANGED` | sender | The file changed after it was offered |
+| `0x0108` | `IO_ERROR` | either | Reading or writing the file failed |
+
+`TRANSFER_REJECT` uses `TRANSFER_DECLINED`, `TRANSFER_LIMIT`, `FILE_TOO_LARGE`,
+`INSUFFICIENT_SPACE`, `TRANSFER_TIMEOUT` or `IO_ERROR`. A receiver shows any other
+value as `CANCELLED` (section 3.3.5). These codes never appear in `CLOSE`, and the
+codes of section 7.2 never appear here.
 
 ## 8. Discovery (provisional)
 
@@ -613,12 +840,19 @@ mDNS may replace UDP broadcast in a later version.
 | `REKEY_INTERVAL` | 3600 s |
 | `DEFAULT_TCP_PORT` | 47821 |
 | `DISCOVERY_PORT` | 47820 (UDP) |
+| `CHUNK_SIZE` | 262 144 bytes (256 KiB) |
+| `MAX_CHUNK_DATA` | 65 511 bytes of chunk data per `CHUNK_DATA` frame |
+| `MAX_INFLIGHT_CHUNKS` | 8 per transfer |
+| `CHUNK_RETRY_LIMIT` | 2 repeat requests per chunk |
+| `MAX_FILE_SIZE` | 64 GiB (68 719 476 736 bytes), receiver default |
+| Hash | BLAKE3, 32-byte output (section 3.3.3) |
 | Timers | Section 6.5 |
 | Pairing limits | Section 4.6 (`MAX_PAIR_HANDSHAKES` 4, `PAIR_FAIL_LIMIT` 3 per 10 min, `PAIR_BLOCK` 10 min, `PAIR_SOURCE_TABLE` 256) |
 
-## 10. Open questions for v0.2
+## 10. Open questions
 
-- Payload formats for messaging (Phase 7) and transfer (Phases 2–3).
+- Payload formats for messaging (Phase 7) and transfer resume (Phase 3,
+  `TRANSFER_RESUME`, keeping partial files).
 - Flow control and priority between transfer streams on the bulk connection (Phase 4).
 - Replay window, explicit per-frame nonces and connection migration for the UDP
   transport (V2).
@@ -651,3 +885,22 @@ mDNS may replace UDP broadcast in a later version.
   initiator's first encrypted frame, which only the holder of the session keys can
   produce (section 4.8). The frame format is unchanged; the initiator sends one
   `PING` it would have sent anyway within `KEEPALIVE_INTERVAL`.
+
+## 12. Decided in v0.2
+
+- **Hash list after acceptance (2026-12-06).** The offer carries only the Merkle
+  root, so it fits one frame for any file size. The leaf hashes follow in
+  `HASH_LIST` frames (32 bytes per 256 KiB chunk, 256 KiB for a 2 GiB file), and
+  each chunk is then checked against its own leaf as it arrives. The alternative,
+  a Merkle proof in every chunk, needs proof generation and checking code and gives
+  the receiver nothing to re-check partial files against in Phase 3.
+- **RFC 6962 tree shape with BLAKE3 (2026-12-06).** Leaf and node prefixes rule out
+  second-preimage tricks between levels; the split at the largest power of two
+  defines the tree for any number of chunks without padding.
+- **`FILE_TRANSFER` feature bit (2026-12-06).** v0.1 peers (release v0.1.0) accept a
+  bulk connection but silently drop transfer frames, so an offer to them would just
+  time out. They already ignore `FEATURES` values, so the bit costs nothing.
+- **No resume in Phase 2 (2026-12-06).** A lost bulk connection fails its transfers
+  and deletes partial files; Phase 3 adds `TRANSFER_RESUME` and keeps them.
+- **Transfer reason codes from `0x0100` (2026-12-06),** separate from connection
+  error codes, so an unknown transfer reason never closes a connection.

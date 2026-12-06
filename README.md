@@ -6,7 +6,8 @@ a reusable C++20 networking core, and (later) a Qt 6 desktop app.
 Status: **Phase 1 complete** — discovery, TCP, Noise handshake, pairing and encrypted
 chat between two PCs (spec v0.1.5), released as
 [v0.1.0](https://github.com/MelchiorRM/2link/releases/tag/v0.1.0) with prebuilt
-binaries for Windows and Linux. Next: Phase 2, file transfer.
+binaries for Windows and Linux. In progress: Phase 2, file transfer (draft spec
+v0.2, [protocol-spec.md §3.3](docs/protocol-spec.md#33-transfer-stream--2)).
 
 ## Build
 
