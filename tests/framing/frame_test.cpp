@@ -81,11 +81,12 @@ TEST(FrameHeader, RoundTripEveryKnownType) {
 TEST(FrameHeader, KnownTypeRegistry) {
   int known = 0;
   for (unsigned raw = 0; raw <= 0xFF; ++raw) known += is_known_frame_type(static_cast<std::uint8_t>(raw));
-  EXPECT_EQ(known, 7 + 4 + 9);
+  EXPECT_EQ(known, 7 + 4 + 10);
   EXPECT_FALSE(is_known_frame_type(0x00));
   EXPECT_FALSE(is_known_frame_type(0x08));
   EXPECT_FALSE(is_known_frame_type(0x14));
-  EXPECT_FALSE(is_known_frame_type(0x29));
+  EXPECT_TRUE(is_known_frame_type(0x29));  // HASH_LIST, v0.2
+  EXPECT_FALSE(is_known_frame_type(0x2A));
   EXPECT_FALSE(is_known_frame_type(0xFF));
 }
 
@@ -122,7 +123,7 @@ TEST(FrameHeaderDecode, RejectsNonZeroFlagsAndReserved) {
 }
 
 TEST(FrameHeaderDecode, RejectsUnknownTypes) {
-  for (int t : {0x00, 0x08, 0x0F, 0x14, 0x1F, 0x29, 0x7F, 0xFF}) {
+  for (int t : {0x00, 0x08, 0x0F, 0x14, 0x1F, 0x2A, 0x7F, 0xFF}) {
     EXPECT_EQ(decode(raw_header(kV, static_cast<std::uint8_t>(t), 0, 0, 0, 0, 0, 16)), FrameError::kUnknownType) << t;
   }
 }
