@@ -120,20 +120,20 @@ design review, no automated test).
 
 | ID | Test | Level | Pass criterion | Phase | Status |
 |----|------|-------|----------------|-------|--------|
-| F1 | Malicious name corpus: `../x`, `/etc/passwd`, `C:\x`, `\\host\share`, `CON`, `a/b`, NUL and control chars, empty, 4 KiB long, Unicode tricks | Unit | Every name rejected or reduced to a safe final component inside the download dir | 2 | planned |
-| F2 | Receive a file whose name already exists | Unit | Existing file untouched; unique name chosen; temp file renamed only after verification | 2 | planned |
-| F3 | Merkle test vectors (0, 1, 2, 3, 5 chunks; last chunk short) | Unit | Roots match vectors computed independently from the BLAKE3 reference implementation | 2 | planned |
-| F3 | Corrupt one chunk after the sender's check; substitute a chunk from another file; send a hash list that does not match the root | Integration | Bad chunk rejected and re-requested, `HASH_MISMATCH` after 2 retries; bad hash list cancelled before any chunk request; final file matches the source | 2 | planned |
-| F3 | Change the source file after offering it | Integration | Sender cancels with `SOURCE_CHANGED`; receiver deletes its partial file | 2 | planned |
-| F4 | Offer a file larger than free space or the size limit | Unit | Offer refused before any write | 2 | planned |
-| F5 | Out-of-range chunk index; duplicate and 9th outstanding request; 3rd retry; 9th pending offer; 5th accepted transfer; unrequested, out-of-order and oversized `CHUNK_DATA`; reused stream ID and `TRANSFER_ID` | Unit | Each fatal case closes with `PROTOCOL_ERROR`; 9th offer rejected with `TRANSFER_LIMIT`; 5th accepted transfer waits for a slot | 2 | planned |
+| F1 | Malicious name corpus: `../x`, `/etc/passwd`, `C:\x`, `\\host\share`, `CON`, `a/b`, NUL and control chars, empty, 4 KiB long, Unicode tricks | Unit | Every name rejected or reduced to a safe final component inside the download dir | 2 | done (2.3 wire rules, 2.4 local names) |
+| F2 | Receive a file whose name already exists | Unit | Existing file untouched; unique name chosen; temp file renamed only after verification | 2 | done (2.4) |
+| F3 | Merkle test vectors (0, 1, 2, 3, 5 chunks; last chunk short) | Unit | Roots match vectors computed independently from the BLAKE3 reference implementation | 2 | done (2.2, vectors from the Rust BLAKE3) |
+| F3 | Corrupt one chunk after the sender's check; substitute a chunk from another file; send a hash list that does not match the root | Integration | Bad chunk rejected and re-requested, `HASH_MISMATCH` after 2 retries; bad hash list cancelled before any chunk request; final file matches the source | 2 | unit done (2.5, two engines in memory); end-to-end over TCP in 2.8 |
+| F3 | Change the source file after offering it | Integration | Sender cancels with `SOURCE_CHANGED`; receiver deletes its partial file | 2 | unit done (2.5); end-to-end in 2.8 |
+| F4 | Offer a file larger than free space or the size limit | Unit | Offer refused before any write | 2 | done (2.4 free space, 2.5 size limit and rejection before asking) |
+| F5 | Out-of-range chunk index; duplicate and 9th outstanding request; 3rd retry; 9th pending offer; 5th accepted transfer; unrequested, out-of-order and oversized `CHUNK_DATA`; reused stream ID and `TRANSFER_ID` | Unit | Each fatal case closes with `PROTOCOL_ERROR`; 9th offer rejected with `TRANSFER_LIMIT`; 5th accepted transfer waits for a slot | 2 | done (2.5) |
 | F6 | Modify a partial file on disk, then resume | Integration | Modified chunks detected and re-fetched | 3 | planned |
-| F7 | Send `CHUNK_DATA` / `TRANSFER_COMPLETE` for an offer the user has not accepted; user rejects an offer | Unit, integration | Fatal before acceptance; nothing written to disk; rejected offer leaves no file | 2 | planned |
-| F8 | Receive a file named `run.sh` / `setup.exe` with executable content | Unit | No execute bit on Linux; Mark of the Web stream on Windows; nothing launched | 2 | planned |
+| F7 | Send `CHUNK_DATA` / `TRANSFER_COMPLETE` for an offer the user has not accepted; user rejects an offer | Unit, integration | Fatal before acceptance; nothing written to disk; rejected offer leaves no file | 2 | unit done (2.5); end-to-end in 2.8 |
+| F8 | Receive a file named `run.sh` / `setup.exe` with executable content | Unit | No execute bit on Linux; Mark of the Web stream on Windows; nothing launched | 2 | done (2.4) |
 | F8 | — | Review | No code path opens or executes received files | 2 | review |
-| F9 | Unanswered offer; accepted transfer whose peer stops sending or requesting | Unit (fake clock) | Rejected or cancelled with `TRANSFER_TIMEOUT` at 300 s / 60 s; partial file deleted | 2 | planned |
+| F9 | Unanswered offer; accepted transfer whose peer stops sending or requesting | Unit (fake clock) | Rejected or cancelled with `TRANSFER_TIMEOUT` at 300 s / 60 s; partial file deleted | 2 | done (2.5) |
 | F10 | Peer without `FILE_TRANSFER` | Unit | No offer sent and no bulk connection opened; user told the peer's 2link is too old | 2 | planned |
-| F11 | Transfer codec round trips and malformed payloads (every frame type, wrong lengths, bad `FILE_NAME`, `CHUNK_SIZE` other than 256 KiB) | Unit, fuzz | Round trips exact; every malformed payload rejected; fuzzing finds no crash | 2 | planned |
+| F11 | Transfer codec round trips and malformed payloads (every frame type, wrong lengths, bad `FILE_NAME`, `CHUNK_SIZE` other than 256 KiB) | Unit, fuzz | Round trips exact; every malformed payload rejected; fuzzing finds no crash | 2 | done (2.3) |
 | F12 | End to end: 0-byte, 1-byte, 256 KiB, 256 KiB + 1, 10 MiB random files, both directions at once, chat during a transfer | Integration | Files byte-identical; chat delivered; no leftover temp files | 2 | planned |
 
 ### 4.5 Local storage

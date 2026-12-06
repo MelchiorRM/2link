@@ -33,7 +33,8 @@ add_executable(twolink_tests
   transfer/hash_test.cpp
   transfer/payloads_test.cpp
   transfer/names_test.cpp
-  transfer/file_io_test.cpp)
+  transfer/file_io_test.cpp
+  transfer/engine_test.cpp)
 target_include_directories(twolink_tests PRIVATE support integration transfer)
 target_link_libraries(twolink_tests PRIVATE
   twolink::core twolink::framing twolink::crypto twolink::identity twolink::session twolink::handshake twolink::connection twolink::transport twolink::discovery twolink::transfer twolink::cli_lib twolink::noisec twolink::options
