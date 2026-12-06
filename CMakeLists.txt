@@ -37,6 +37,7 @@ add_subdirectory(src/handshake)
 add_subdirectory(src/connection)
 add_subdirectory(src/transport)
 add_subdirectory(src/discovery)
+add_subdirectory(src/transfer)
 add_subdirectory(apps/cli)
 
 if(TWOLINK_BUILD_TESTS)
