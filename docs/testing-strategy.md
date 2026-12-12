@@ -132,7 +132,7 @@ design review, no automated test).
 | F8 | Receive a file named `run.sh` / `setup.exe` with executable content | Unit | No execute bit on Linux; Mark of the Web stream on Windows; nothing launched | 2 | done (2.4) |
 | F8 | — | Review | No code path opens or executes received files | 2 | review |
 | F9 | Unanswered offer; accepted transfer whose peer stops sending or requesting | Unit (fake clock) | Rejected or cancelled with `TRANSFER_TIMEOUT` at 300 s / 60 s; partial file deleted | 2 | done (2.5) |
-| F10 | Peer without `FILE_TRANSFER` | Unit | No offer sent and no bulk connection opened; user told the peer's 2link is too old | 2 | planned |
+| F10 | Peer without `FILE_TRANSFER` | Unit | No offer sent and no bulk connection opened; user told the peer's 2link is too old | 2 | done |
 | F11 | Transfer codec round trips and malformed payloads (every frame type, wrong lengths, bad `FILE_NAME`, `CHUNK_SIZE` other than 256 KiB) | Unit, fuzz | Round trips exact; every malformed payload rejected; fuzzing finds no crash | 2 | done (2.3) |
 | F12 | End to end: 0-byte, 1-byte, 256 KiB, 256 KiB + 1, 10 MiB random files, both directions at once, chat during a transfer | Integration | Files byte-identical; chat delivered; no leftover temp files | 2 | planned |
 

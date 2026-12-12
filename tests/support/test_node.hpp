@@ -56,6 +56,9 @@ struct TestNode {
       messages.emplace_back(from, text);
     };
     obs.on_closed = [this](const ClosedInfo& c) { closed.push_back(c); };
+    obs.on_transfer = [this](const DeviceId&, const twolink::transfer::TransferEvent& e) {
+      transfers.push_back(e);
+    };
     node = std::make_unique<Node>(io, key, *trust, this->name, std::move(obs));
   }
   ~TestNode() {
@@ -89,6 +92,7 @@ struct TestNode {
   std::vector<PeerInfo> established;
   std::vector<std::pair<DeviceId, std::string>> messages;
   std::vector<ClosedInfo> closed;
+  std::vector<twolink::transfer::TransferEvent> transfers;
 };
 
 class NodeTest : public ::testing::Test {

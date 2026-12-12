@@ -23,6 +23,7 @@ add_executable(twolink_tests
   connection/payloads_test.cpp
   connection/connection_test.cpp
   transport/node_test.cpp
+  transport/node_transfer_test.cpp
   discovery/announcement_test.cpp
   discovery/device_table_test.cpp
   discovery/interfaces_test.cpp
