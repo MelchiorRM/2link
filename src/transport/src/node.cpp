@@ -3,6 +3,8 @@
 #include <chrono>
 #include <utility>
 
+#include "twolink/transfer/names.hpp"
+
 namespace twolink::transport {
 
 using connection::Event;
@@ -25,8 +27,26 @@ Node::~Node() {
   stop();
 }
 
+std::string_view to_string(SendResult result) noexcept {
+  switch (result) {
+    case SendResult::kStarted: return "started";
+    case SendResult::kNotConnected: return "not connected";
+    case SendResult::kPeerTooOld: return "the other device's 2link cannot receive files (too old)";
+    case SendResult::kNoAddress: return "no address to reach the other device for file data";
+    case SendResult::kNotFound: return "file not found";
+    case SendResult::kNotRegular: return "not a regular file";
+    case SendResult::kBadName: return "file name is not valid UTF-8";
+    case SendResult::kIoError: return "cannot read the file";
+  }
+  return "unknown";
+}
+
 handshake::HandshakePayload Node::local_payload() const {
-  return handshake::HandshakePayload{device_name_, ConnectionRole::kPrimary, 0u};
+  handshake::HandshakePayload p{device_name_, ConnectionRole::kPrimary,
+                                settings_.enabled ? handshake::kFeatureFileTransfer : 0u,
+                                std::nullopt};
+  if (const auto listening = port(); listening != 0) p.tcp_port = listening;
+  return p;
 }
 
 // --- listening --------------------------------------------------------------------
@@ -97,8 +117,9 @@ void Node::on_accept(asio::ip::tcp::socket socket) {
 void Node::stop() {
   std::error_code ec;
   acceptor_.close(ec);
+  join_workers();
   auto links = std::exchange(links_, {});
-  peers_.clear();
+  peers_.clear();  // engines discard unfinished incoming files
   for (auto& [id, entry] : links) {
     if (entry.attempt && entry.attempt->has_value()) gate_.fail(**entry.attempt, Clock::now());
     entry.link->detach();
@@ -215,7 +236,17 @@ void Node::on_event(Link& link, Event event) {
     case Event::Kind::kMessage:
       if (entry.peer && observer_.on_message) observer_.on_message(*entry.peer, event.text);
       return;
-    case Event::Kind::kFrame: return;  // transfer frames: Phase 2
+    case Event::Kind::kFrame: {
+      if (!entry.peer) return;
+      const DeviceId peer = *entry.peer;
+      const auto pit = peers_.find(peer);
+      if (pit == peers_.end() || !pit->second.engine || pit->second.engine_link != link.id()) return;
+      const ErrorCode code =
+          pit->second.engine->on_frame(event.type, event.stream_id, event.payload, Clock::now());
+      if (code != ErrorCode::kNoError) link.close(code);  // §3.3: fatal for the connection
+      after_engine(peer);
+      return;
+    }
     case Event::Kind::kClosed: on_closed(link.id(), event); return;
   }
 }
@@ -245,6 +276,25 @@ void Node::on_established(Entry& entry, const Event& event) {
   const std::string name = event.peer.device_name;
   const bool paired = event.paired;
   if (!register_link(id, peer, role)) return;
+
+  PeerLinks& pl = peers_[peer];
+  if (role == ConnectionRole::kPrimary) {
+    pl.file_transfer = event.peer.features &&
+                       (*event.peer.features & handshake::kFeatureFileTransfer) != 0;
+    // Where to open a bulk connection (§6.4): the peer's TCP_PORT, else the
+    // port we connected to.
+    std::error_code ec;
+    const auto addr = asio::ip::make_address(entry.link->remote_address(), ec);
+    std::optional<std::uint16_t> port = event.peer.tcp_port;
+    if (!port && entry.link->connection()->noise_role() == crypto::Role::kInitiator) {
+      port = entry.link->remote_port();
+    }
+    pl.bulk_endpoint.reset();
+    if (!ec && port) pl.bulk_endpoint = asio::ip::tcp::endpoint(addr, *port);
+  } else {
+    if (pl.bulk_attempt == id) pl.bulk_attempt = 0;
+    start_engine(peer, *entry.link);
+  }
   if (observer_.on_established) observer_.on_established(PeerInfo{id, peer, name, role, paired});
 }
 
@@ -296,16 +346,33 @@ void Node::on_closed(LinkId id, const Event& event) {
 
   ClosedInfo info{id, entry.peer, event.code, event.by_peer, event.transport_lost, event.reason};
   LinkId bulk_to_close = 0;
+  std::vector<transfer::TransferEvent> lost;
   if (entry.peer) {
     const auto pit = peers_.find(*entry.peer);
     if (pit != peers_.end()) {
-      if (pit->second.primary == id) {
-        pit->second.primary = 0;
-        bulk_to_close = pit->second.bulk;  // closing the primary closes the bulk (§6.4)
+      PeerLinks& pl = pit->second;
+      if (pl.engine_link == id && pl.engine) {
+        pl.engine->abort_all();  // Phase 2: transfers end with the connection
+        lost = pl.engine->take_events();
+        pl.engine.reset();
+        pl.engine_link = 0;
+        if (pl.engine_timer) pl.engine_timer->cancel();
       }
-      if (pit->second.bulk == id) pit->second.bulk = 0;
-      if (pit->second.primary == 0 && pit->second.bulk == 0) peers_.erase(pit);
+      if (pl.primary == id) {
+        pl.primary = 0;
+        bulk_to_close = pl.bulk;  // closing the primary closes the bulk (§6.4)
+      }
+      if (pl.bulk == id) pl.bulk = 0;
+      const bool attempt_failed = pl.bulk_attempt == id;
+      if (attempt_failed) pl.bulk_attempt = 0;
+      if (pl.primary == 0 || (attempt_failed && pl.bulk == 0)) {
+        fail_waiting(*entry.peer, pl.primary == 0);
+      }
+      if (pl.primary == 0 && pl.bulk == 0 && pl.hashing == 0) peers_.erase(pit);
     }
+  }
+  if (entry.peer) {
+    for (const auto& e : lost) report(*entry.peer, e);
   }
   forget_later(id);
   if (observer_.on_closed) observer_.on_closed(info);
@@ -320,6 +387,284 @@ void Node::forget_later(LinkId id) {
     const auto token = alive.lock();
     if (token && *token) links_.erase(id);
   });
+}
+
+// --- file transfer ---------------------------------------------------------------
+
+namespace {
+
+constexpr std::size_t kBulkHighWater = 1024 * 1024;  // bytes queued before we stop pulling
+
+transfer::TransferEvent failure(std::string name, std::uint64_t size, transfer::TransferReason reason,
+                                bool connection_lost) {
+  transfer::TransferEvent e;
+  e.kind = transfer::TransferEvent::Kind::kFailed;
+  e.direction = transfer::Direction::kSend;
+  e.name = std::move(name);
+  e.size = size;
+  e.reason = reason;
+  e.connection_lost = connection_lost;
+  return e;
+}
+
+}  // namespace
+
+transfer::EngineConfig Node::engine_config(bool bulk_initiator) {
+  transfer::EngineConfig c;
+  c.bulk_initiator = bulk_initiator;
+  c.max_file_size = settings_.max_file_size;
+  c.fits_free_space = [this](std::uint64_t size) {
+    if (settings_.download_dir.empty()) return true;  // open_sink refuses instead
+    if (transfer::ensure_download_dir(settings_.download_dir) != transfer::FileError::kOk) return false;
+    return transfer::fits_free_space(settings_.download_dir, size);
+  };
+  c.open_sink = [this](const transfer::Offer& offer) -> std::unique_ptr<transfer::ChunkSink> {
+    if (settings_.download_dir.empty() ||
+        transfer::ensure_download_dir(settings_.download_dir) != transfer::FileError::kOk) {
+      return nullptr;
+    }
+    transfer::FileError err{};
+    auto file = transfer::IncomingFile::create(settings_.download_dir, offer.id, err);
+    if (!file) return nullptr;
+    return transfer::make_sink(std::move(*file));
+  };
+  return c;
+}
+
+SendResult Node::send_file(const DeviceId& peer, const std::filesystem::path& path) {
+  if (!connected(peer)) return SendResult::kNotConnected;
+  PeerLinks& pl = peers_[peer];
+  if (!pl.file_transfer) return SendResult::kPeerTooOld;
+  if (!pl.engine && pl.bulk == 0 && !pl.bulk_endpoint) return SendResult::kNoAddress;
+  const auto name = transfer::wire_file_name(path);
+  if (!name) return SendResult::kBadName;
+  transfer::FileError err{};
+  auto file = transfer::SourceFile::open(path, err);
+  if (!file) {
+    switch (err) {
+      case transfer::FileError::kNotFound: return SendResult::kNotFound;
+      case transfer::FileError::kNotRegular: return SendResult::kNotRegular;
+      default: return SendResult::kIoError;
+    }
+  }
+
+  // Hash on a worker thread so the connections keep running (a large file
+  // takes seconds to minutes). The result comes back on the io thread.
+  const std::uint64_t worker = next_worker_++;
+  ++pl.hashing;
+  auto stopping = stopping_;
+  workers_.emplace(worker, std::thread([this, peer, worker, stopping, alive = std::weak_ptr<bool>(alive_),
+                                        name = *name, file = std::move(*file)]() mutable {
+    const std::uint64_t size = file.size();
+    std::optional<PreparedOffer> prepared;
+    std::vector<transfer::Hash> leaves;
+    leaves.reserve(static_cast<std::size_t>(transfer::chunk_count(size)));
+    std::vector<std::uint8_t> buf(transfer::kChunkSize);
+    bool ok = true;
+    for (std::uint64_t i = 0; ok && i < transfer::chunk_count(size); ++i) {
+      if (stopping->load()) return;  // the Node is going away and joins us
+      const auto len = transfer::chunk_length(size, i);
+      ok = file.read_at(i * transfer::kChunkSize, {buf.data(), len}) == transfer::FileError::kOk;
+      if (ok) leaves.push_back(transfer::leaf_hash({buf.data(), len}));
+    }
+    if (ok) {
+      PreparedOffer p;
+      // TRANSFER_ID: 16 bytes from the CSPRNG.
+      const std::uint64_t r1 = connection::random_conn_id();
+      const std::uint64_t r2 = connection::random_conn_id();
+      for (int k = 0; k < 8; ++k) {
+        p.offer.id[static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(r1 >> (8 * k));
+        p.offer.id[static_cast<std::size_t>(k + 8)] = static_cast<std::uint8_t>(r2 >> (8 * k));
+      }
+      p.offer.name = name;
+      p.offer.size = size;
+      p.offer.root = transfer::merkle_root(leaves);
+      p.leaves = std::move(leaves);
+      p.source = transfer::make_source(std::move(file));
+      prepared = std::move(p);
+    }
+    asio::post(io_, [this, alive, peer, worker, name, size, prepared = std::move(prepared)]() mutable {
+      const auto token = alive.lock();
+      if (token && *token) on_prepared(peer, name, size, std::move(prepared), worker);
+    });
+  }));
+  return SendResult::kStarted;
+}
+
+void Node::on_prepared(const DeviceId& peer, std::string name, std::uint64_t size,
+                       std::optional<PreparedOffer> prepared, std::uint64_t worker) {
+  if (const auto it = workers_.find(worker); it != workers_.end()) {
+    it->second.join();  // it posted this as its last action
+    workers_.erase(it);
+  }
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end()) return;
+  PeerLinks& pl = pit->second;
+  --pl.hashing;
+  if (!prepared) {
+    report(peer, failure(std::move(name), size, transfer::TransferReason::kIoError, false));
+  } else if (pl.primary == 0) {
+    report(peer, failure(std::move(name), size, transfer::TransferReason::kCancelled, true));
+  } else {
+    pl.waiting.push_back(std::move(*prepared));
+    if (pl.engine) {
+      submit_waiting(peer);
+      after_engine(peer);
+    } else {
+      ensure_bulk(peer);
+    }
+  }
+  const auto again = peers_.find(peer);
+  if (again != peers_.end() && again->second.primary == 0 && again->second.bulk == 0 &&
+      again->second.hashing == 0) {
+    peers_.erase(again);
+  }
+}
+
+void Node::ensure_bulk(const DeviceId& peer) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end()) return;
+  PeerLinks& pl = pit->second;
+  if (pl.engine || pl.bulk != 0 || pl.bulk_attempt != 0) return;  // ready or on its way
+  std::optional<LinkId> id;
+  if (pl.bulk_endpoint) id = reconnect(peer, *pl.bulk_endpoint, ConnectionRole::kBulk);
+  if (!id) {
+    fail_waiting(peer, true);
+    return;
+  }
+  peers_[peer].bulk_attempt = *id;
+}
+
+void Node::start_engine(const DeviceId& peer, Link& link) {
+  PeerLinks& pl = peers_[peer];
+  if (pl.engine) {  // a duplicate bulk replaced the old one
+    pl.engine->abort_all();
+    for (const auto& e : pl.engine->take_events()) report(peer, e);
+  }
+  const bool initiator = link.connection()->noise_role() == crypto::Role::kInitiator;
+  peers_[peer].engine = std::make_unique<transfer::Engine>(engine_config(initiator));
+  peers_[peer].engine_link = link.id();
+  if (!peers_[peer].engine_timer) peers_[peer].engine_timer = std::make_shared<asio::steady_timer>(io_);
+  link.set_drain_handler([this, peer](Link&) { after_engine(peer); });
+  submit_waiting(peer);
+  after_engine(peer);
+}
+
+void Node::submit_waiting(const DeviceId& peer) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return;
+  auto waiting = std::exchange(pit->second.waiting, {});
+  for (auto& w : waiting) {
+    const std::string name = w.offer.name;
+    const std::uint64_t size = w.offer.size;
+    const auto pit2 = peers_.find(peer);
+    if (pit2 == peers_.end() || !pit2->second.engine ||
+        !pit2->second.engine->offer(w.offer, std::move(w.leaves), std::move(w.source), Clock::now())) {
+      report(peer, failure(name, size, transfer::TransferReason::kIoError, false));
+    }
+  }
+}
+
+void Node::fail_waiting(const DeviceId& peer, bool connection_lost) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end()) return;
+  auto waiting = std::exchange(pit->second.waiting, {});
+  for (const auto& w : waiting) {
+    report(peer, failure(w.offer.name, w.offer.size, transfer::TransferReason::kCancelled, connection_lost));
+  }
+}
+
+void Node::report(const DeviceId& peer, const transfer::TransferEvent& event) {
+  if (observer_.on_transfer) observer_.on_transfer(peer, event);
+}
+
+void Node::after_engine(const DeviceId& peer) {
+  auto pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return;
+  for (const auto& e : pit->second.engine->take_events()) report(peer, e);
+
+  // The observer may have changed things: look everything up again.
+  pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return;
+  PeerLinks& pl = pit->second;
+  Link* link = find(pl.engine_link);
+  if (link == nullptr || link->closed()) return;
+  const auto now = Clock::now();
+  while (link->queued_bytes() < kBulkHighWater) {
+    auto frame = pl.engine->next_frame(now);
+    if (!frame) break;
+    if (link->send_transfer(frame->type, frame->stream_id, frame->payload) != ErrorCode::kNoError) break;
+    if (link->closed()) return;
+  }
+  // Frames sent may have ended transfers (CANCEL / COMPLETE are reported at once).
+  for (const auto& e : pl.engine->take_events()) report(peer, e);
+
+  const auto again = peers_.find(peer);
+  if (again == peers_.end() || !again->second.engine || !again->second.engine_timer) return;
+  auto timer = again->second.engine_timer;
+  const auto deadline = again->second.engine->next_deadline();
+  if (!deadline) {
+    timer->cancel();
+    return;
+  }
+  timer->expires_at(*deadline);
+  timer->async_wait([this, peer, alive = std::weak_ptr<bool>(alive_)](const std::error_code& ec) {
+    const auto token = alive.lock();
+    if (ec || !token || !*token) return;
+    const auto it = peers_.find(peer);
+    if (it == peers_.end() || !it->second.engine) return;
+    it->second.engine->on_tick(Clock::now());
+    after_engine(peer);
+  });
+}
+
+bool Node::accept_transfer(const DeviceId& peer, std::uint32_t stream_id) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return false;
+  const bool ok = pit->second.engine->accept(stream_id, Clock::now());
+  after_engine(peer);
+  return ok;
+}
+
+bool Node::reject_transfer(const DeviceId& peer, std::uint32_t stream_id) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return false;
+  const bool ok = pit->second.engine->reject(stream_id, Clock::now());
+  after_engine(peer);
+  return ok;
+}
+
+bool Node::cancel_transfer(const DeviceId& peer, std::uint32_t stream_id) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return false;
+  const bool ok = pit->second.engine->cancel(stream_id, Clock::now());
+  after_engine(peer);
+  return ok;
+}
+
+std::vector<transfer::TransferInfo> Node::transfers(const DeviceId& peer) const {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end() || !pit->second.engine) return {};
+  return pit->second.engine->transfers();
+}
+
+std::size_t Node::preparing(const DeviceId& peer) const {
+  const auto pit = peers_.find(peer);
+  return pit == peers_.end() ? 0 : pit->second.hashing + pit->second.waiting.size();
+}
+
+bool Node::supports_transfer(const DeviceId& peer) const {
+  const auto pit = peers_.find(peer);
+  return pit != peers_.end() && pit->second.file_transfer;
+}
+
+void Node::join_workers() {
+  stopping_->store(true);
+  for (auto& [id, t] : workers_) {
+    if (t.joinable()) t.join();
+  }
+  workers_.clear();
+  stopping_ = std::make_shared<std::atomic<bool>>(false);
 }
 
 }  // namespace twolink::transport

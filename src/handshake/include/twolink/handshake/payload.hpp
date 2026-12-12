@@ -26,6 +26,8 @@ enum class Tag : std::uint8_t {
 };
 
 inline constexpr std::uint8_t kCriticalTagBit = 0x80;
+// FEATURES bits (spec v0.2 §4.3).
+inline constexpr std::uint32_t kFeatureFileTransfer = 0x00000001;
 inline constexpr std::size_t kMaxDeviceNameSize = 64;
 
 // §6.4: which connection of a peer pair this is.

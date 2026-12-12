@@ -12,16 +12,24 @@
 //   resolved by the lower initiator device_id; if both connections have the
 //   same initiator, the newer one wins (the older is presumed stale). A bulk
 //   connection needs an established primary; closing the primary closes it.
+// - File transfer (spec v0.2 §3.3): every bulk connection gets a
+//   transfer::Engine. send_file() hashes the file on a worker thread, opens the
+//   bulk connection if needed (to the peer's TCP_PORT, §6.4) and offers it.
+//   The engine's output is pulled whenever the bulk link's write queue runs
+//   low, so file data is read no faster than the network takes it.
 //
 // Threading: like Link, everything runs on the io_context's thread.
 
+#include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <asio.hpp>
@@ -29,6 +37,7 @@
 #include "twolink/connection/pairing_gate.hpp"
 #include "twolink/identity/device_id.hpp"
 #include "twolink/identity/trust_store.hpp"
+#include "twolink/transfer/engine.hpp"
 #include "twolink/transport/link.hpp"
 
 namespace twolink::transport {
@@ -70,7 +79,31 @@ struct NodeObserver {
   std::function<void(const PeerInfo&)> on_established;
   std::function<void(const identity::DeviceId&, const std::string& text)> on_message;
   std::function<void(const ClosedInfo&)> on_closed;
+  // Transfer progress. A file that fails before it is offered (hashing error,
+  // bulk connection failed) is reported as kFailed with stream_id 0.
+  std::function<void(const identity::DeviceId&, const transfer::TransferEvent&)> on_transfer;
 };
+
+struct TransferSettings {
+  // false: do not announce FILE_TRANSFER, so peers treat us like a v0.1
+  // device and send no offers (§3.3.1).
+  bool enabled = true;
+  std::filesystem::path download_dir;  // empty: every offer is rejected (IO_ERROR)
+  std::uint64_t max_file_size = transfer::kMaxFileSize;
+};
+
+enum class SendResult : std::uint8_t {
+  kStarted,       // hashing; the offer follows (or an on_transfer kFailed)
+  kNotConnected,  // no established primary connection to the peer
+  kPeerTooOld,    // the peer did not announce FILE_TRANSFER
+  kNoAddress,     // no address to open the bulk connection to
+  kNotFound,
+  kNotRegular,
+  kBadName,       // the file name is not valid UTF-8
+  kIoError,
+};
+
+[[nodiscard]] std::string_view to_string(SendResult result) noexcept;
 
 class Node {
  public:
@@ -103,6 +136,20 @@ class Node {
 
   // Over the peer's primary connection. kInternalError if not connected.
   [[nodiscard]] ErrorCode send_message(const identity::DeviceId& peer, std::string_view text);
+
+  // --- File transfer ---------------------------------------------------------
+  void set_transfer_settings(TransferSettings settings) { settings_ = std::move(settings); }
+  [[nodiscard]] SendResult send_file(const identity::DeviceId& peer,
+                                     const std::filesystem::path& path);
+  // The user's decision on an incoming offer; false if there is no such offer.
+  bool accept_transfer(const identity::DeviceId& peer, std::uint32_t stream_id);
+  bool reject_transfer(const identity::DeviceId& peer, std::uint32_t stream_id);
+  bool cancel_transfer(const identity::DeviceId& peer, std::uint32_t stream_id);
+  // Open transfers on the peer's bulk connection.
+  [[nodiscard]] std::vector<transfer::TransferInfo> transfers(const identity::DeviceId& peer) const;
+  // Files being hashed or waiting for the bulk connection.
+  [[nodiscard]] std::size_t preparing(const identity::DeviceId& peer) const;
+  [[nodiscard]] bool supports_transfer(const identity::DeviceId& peer) const;
   void disconnect(const identity::DeviceId& peer);
 
   [[nodiscard]] bool connected(const identity::DeviceId& peer) const;
@@ -120,9 +167,25 @@ class Node {
     std::shared_ptr<std::optional<connection::PairAttempt>> attempt;
     std::optional<identity::DeviceId> peer;
   };
+  struct PreparedOffer {
+    transfer::Offer offer;
+    std::vector<transfer::Hash> leaves;
+    std::unique_ptr<transfer::ChunkSource> source;
+  };
   struct PeerLinks {
     LinkId primary = 0;
     LinkId bulk = 0;
+    // From the primary handshake.
+    bool file_transfer = false;
+    std::optional<asio::ip::tcp::endpoint> bulk_endpoint;
+    // Our outgoing bulk connection while it is being set up.
+    LinkId bulk_attempt = 0;
+    // The engine of the established bulk connection `engine_link`.
+    std::unique_ptr<transfer::Engine> engine;
+    LinkId engine_link = 0;
+    std::shared_ptr<asio::steady_timer> engine_timer;
+    std::size_t hashing = 0;
+    std::vector<PreparedOffer> waiting;  // hashed, waiting for the engine
   };
 
   void start_accept();
@@ -140,6 +203,19 @@ class Node {
   const Link* find(LinkId id) const;
   void forget_later(LinkId id);
 
+  // File transfer.
+  void on_prepared(const identity::DeviceId& peer, std::string name, std::uint64_t size,
+                   std::optional<PreparedOffer> prepared, std::uint64_t worker);
+  void ensure_bulk(const identity::DeviceId& peer);
+  void start_engine(const identity::DeviceId& peer, Link& link);
+  void submit_waiting(const identity::DeviceId& peer);
+  void fail_waiting(const identity::DeviceId& peer, bool connection_lost);
+  // Delivers engine events, pulls frames into the bulk link, re-arms the timer.
+  void after_engine(const identity::DeviceId& peer);
+  void report(const identity::DeviceId& peer, const transfer::TransferEvent& event);
+  transfer::EngineConfig engine_config(bool bulk_initiator);
+  void join_workers();
+
   asio::io_context& io_;
   const crypto::StaticKeyPair& local_;
   identity::TrustStore& trust_;
@@ -151,6 +227,10 @@ class Node {
   std::map<LinkId, Entry> links_;
   std::map<identity::DeviceId, PeerLinks> peers_;
   std::size_t message_rate_ = kMaxMessagesPerSecond;
+  TransferSettings settings_;
+  std::map<std::uint64_t, std::thread> workers_;  // hashing threads
+  std::uint64_t next_worker_ = 1;
+  std::shared_ptr<std::atomic<bool>> stopping_ = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
