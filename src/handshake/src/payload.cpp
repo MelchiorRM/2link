@@ -33,6 +33,7 @@ PayloadError encode_payload(const HandshakePayload& payload, std::vector<std::ui
   if (payload.role != ConnectionRole::kPrimary && payload.role != ConnectionRole::kBulk) {
     return PayloadError::kBadRole;
   }
+  if (payload.tcp_port && *payload.tcp_port == 0) return PayloadError::kBadTcpPort;
   const auto* name = reinterpret_cast<const std::uint8_t*>(payload.device_name.data());
   append_tlv(out, static_cast<std::uint8_t>(Tag::kDeviceName),
              std::span(name, payload.device_name.size()));
@@ -44,7 +45,6 @@ PayloadError encode_payload(const HandshakePayload& payload, std::vector<std::ui
     append_tlv(out, static_cast<std::uint8_t>(Tag::kFeatures), f);
   }
   if (payload.tcp_port) {
-    if (*payload.tcp_port == 0) return PayloadError::kBadTcpPort;
     std::array<std::uint8_t, 2> p{};
     store_be<std::uint16_t>(p, *payload.tcp_port);
     append_tlv(out, static_cast<std::uint8_t>(Tag::kTcpPort), p);
