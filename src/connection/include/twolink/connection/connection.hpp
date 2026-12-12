@@ -167,6 +167,14 @@ class Connection {
   // on a bulk connection, kInternalError if not established.
   [[nodiscard]] ErrorCode send_message(std::string_view text, Clock::time_point now, Bytes& out);
 
+  // ESTABLISHED, bulk only: a transfer frame (spec v0.2 §3.3) on stream >= 2.
+  // kInvalidStream on a primary connection or for a non-transfer type or
+  // stream, kFrameTooLarge for a payload over the frame limit, kInternalError
+  // if not established.
+  [[nodiscard]] ErrorCode send_transfer(framing::FrameType type, std::uint32_t stream_id,
+                                        std::span<const std::uint8_t> payload,
+                                        Clock::time_point now, Bytes& out);
+
   // Local close. Sends CLOSE when keys exist; no-op once closing.
   void close(ErrorCode code, Clock::time_point now, Bytes& out);
 

@@ -346,6 +346,18 @@ ErrorCode Connection::send_message(std::string_view text, Clock::time_point now,
              : ErrorCode::kInternalError;
 }
 
+ErrorCode Connection::send_transfer(FrameType type, std::uint32_t stream_id,
+                                    std::span<const std::uint8_t> payload, Clock::time_point now,
+                                    Bytes& out) {
+  if (state_ != State::kEstablished) return ErrorCode::kInternalError;
+  if (role_ != ConnectionRole::kBulk || stream_id < framing::kFirstTransferStream ||
+      framing::stream_class_for(type) != framing::StreamClass::kTransfer) {
+    return ErrorCode::kInvalidStream;
+  }
+  if (payload.size() + framing::kAeadTagSize > framing::kMaxPayload) return ErrorCode::kFrameTooLarge;
+  return send(type, stream_id, payload, now, out) ? ErrorCode::kNoError : ErrorCode::kInternalError;
+}
+
 void Connection::close(ErrorCode code, Clock::time_point now, Bytes& out) {
   switch (state_) {
     case State::kHandshaking: finish(code, false, {}); return;

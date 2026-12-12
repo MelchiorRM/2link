@@ -87,7 +87,10 @@ void Link::start_connect(const asio::ip::tcp::endpoint& to, const crypto::Static
 void Link::remember_remote() {
   std::error_code ec;
   const auto ep = socket_.remote_endpoint(ec);
-  if (!ec) remote_address_ = ep.address().to_string();
+  if (!ec) {
+    remote_address_ = ep.address().to_string();
+    remote_port_ = ep.port();
+  }
 }
 
 std::optional<connection::State> Link::state() const noexcept {
@@ -159,6 +162,7 @@ void Link::process_pending() {
 
 void Link::enqueue(connection::Bytes bytes) {
   if (bytes.empty() || closed_) return;
+  queued_bytes_ += bytes.size();
   write_queue_.push_back(std::move(bytes));
   start_write();
 }
@@ -175,12 +179,16 @@ void Link::start_write() {
                         self->after({});
                         return;
                       }
+                      self->queued_bytes_ -= self->write_queue_.front().size();
                       self->write_queue_.pop_front();
                       if (self->write_queue_.empty()) {
                         self->conn_->on_flushed(Clock::now());
                         self->after({});
                       } else {
                         self->start_write();
+                      }
+                      if (!self->closed_ && self->on_drain_ && self->queued_bytes_ < kWriteLowWater) {
+                        self->on_drain_(*self);
                       }
                     });
 }
@@ -258,6 +266,15 @@ ErrorCode Link::send_message(std::string_view text) {
   return e;
 }
 
+ErrorCode Link::send_transfer(framing::FrameType type, std::uint32_t stream_id,
+                              std::span<const std::uint8_t> payload) {
+  if (closed_ || !conn_) return ErrorCode::kInternalError;
+  connection::Bytes out;
+  const ErrorCode e = conn_->send_transfer(type, stream_id, payload, Clock::now(), out);
+  after(std::move(out));
+  return e;
+}
+
 void Link::close(ErrorCode code) {
   if (closed_) return;
   if (!conn_) {  // still connecting
@@ -271,6 +288,7 @@ void Link::close(ErrorCode code) {
 
 void Link::detach() {
   on_event_ = nullptr;
+  on_drain_ = nullptr;
   shutdown_socket();
 }
 
