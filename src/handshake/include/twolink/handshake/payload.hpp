@@ -34,8 +34,8 @@ enum class ConnectionRole : std::uint8_t { kPrimary = 0, kBulk = 1 };
 struct HandshakePayload {
   std::string device_name;  // UTF-8, 1..64 bytes
   ConnectionRole role = ConnectionRole::kPrimary;
-  std::optional<std::uint32_t> features;  // v0.1 senders send 0 or omit it
-  std::optional<std::uint16_t> tcp_port;  // v0.2: where this device accepts connections
+  std::optional<std::uint32_t> features{};  // v0.1 senders send 0 or omit it
+  std::optional<std::uint16_t> tcp_port{};  // v0.2: where this device accepts connections
 
   friend bool operator==(const HandshakePayload&, const HandshakePayload&) = default;
 };
