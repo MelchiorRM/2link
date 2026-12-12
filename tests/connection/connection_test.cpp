@@ -399,6 +399,48 @@ TEST(Connection, BulkConnectionCarriesNoMessages) {  // §6.4
   EXPECT_EQ(p.ca->send_message("x", kT0, p.a_out), ErrorCode::kInvalidStream);
 }
 
+TEST(Connection, TransferFramesFlowOnBulk) {  // spec v0.2 §3.3, §6.4
+  Pair p;
+  start(p, HandshakeKind::kReconnect, ConnectionRole::kBulk);
+  run(p);
+  ASSERT_EQ(p.cb->state(), State::kEstablished);
+  static_cast<void>(p.ca->take_events());
+  static_cast<void>(p.cb->take_events());
+  const Bytes payload{0, 0, 0, 7};
+  ASSERT_EQ(p.ca->send_transfer(FrameType::kChunkRequest, 2, payload, kT0, p.a_out), ErrorCode::kNoError);
+  ASSERT_EQ(p.cb->send_transfer(FrameType::kChunkAck, 3, payload, kT0, p.b_out), ErrorCode::kNoError);
+  run(p);
+  auto eb = p.cb->take_events();
+  ASSERT_EQ(eb.size(), 1u);
+  EXPECT_EQ(eb[0].kind, Event::Kind::kFrame);
+  EXPECT_EQ(eb[0].type, FrameType::kChunkRequest);
+  EXPECT_EQ(eb[0].stream_id, 2u);
+  EXPECT_EQ(eb[0].payload, payload);
+  auto ea = p.ca->take_events();
+  ASSERT_EQ(ea.size(), 1u);
+  EXPECT_EQ(ea[0].type, FrameType::kChunkAck);
+
+  // Largest payload that fits one frame, and one byte more.
+  EXPECT_EQ(p.ca->send_transfer(FrameType::kChunkData, 2, Bytes(65'519, 1), kT0, p.a_out), ErrorCode::kNoError);
+  EXPECT_EQ(p.ca->send_transfer(FrameType::kChunkData, 2, Bytes(65'520, 1), kT0, p.a_out), ErrorCode::kFrameTooLarge);
+  // Wrong stream or frame type.
+  EXPECT_EQ(p.ca->send_transfer(FrameType::kChunkData, 1, payload, kT0, p.a_out), ErrorCode::kInvalidStream);
+  EXPECT_EQ(p.ca->send_transfer(FrameType::kMsg, 2, payload, kT0, p.a_out), ErrorCode::kInvalidStream);
+  run(p);
+  EXPECT_EQ(p.cb->state(), State::kEstablished);
+}
+
+TEST(Connection, NoTransferFramesOnPrimary) {
+  Pair p;
+  established(p);
+  EXPECT_EQ(p.ca->send_transfer(FrameType::kChunkData, 2, Bytes{0, 0, 0, 0, 0, 0, 0, 0, 1}, kT0, p.a_out),
+            ErrorCode::kInvalidStream);
+  Pair q;
+  start(q, HandshakeKind::kReconnect, ConnectionRole::kBulk);
+  EXPECT_EQ(q.ca->send_transfer(FrameType::kChunkAck, 2, Bytes{0, 0, 0, 0}, kT0, q.a_out),
+            ErrorCode::kInternalError);  // not established yet
+}
+
 TEST(Connection, BulkCannotPair) {
   Pair p;
   InitiatorParams params{HandshakeKind::kPair, ConnectionRole::kBulk, std::nullopt, kConnId};
