@@ -36,6 +36,8 @@ using namespace std::chrono_literals;
 inline constexpr Clock::duration kConnectTimeout = 5s;
 // §6.6: incoming MSG frames per second before the Link stops reading (back-pressure).
 inline constexpr std::size_t kMaxMessagesPerSecond = 50;
+// The drain handler runs when a write completes with fewer bytes than this queued.
+inline constexpr std::size_t kWriteLowWater = 256 * 1024;
 
 class Link : public std::enable_shared_from_this<Link> {
  public:
@@ -65,6 +67,9 @@ class Link : public std::enable_shared_from_this<Link> {
   void confirm_sas();
   void reject_sas();
   [[nodiscard]] ErrorCode send_message(std::string_view text);
+  // Bulk connections: a transfer frame (connection::Connection::send_transfer).
+  [[nodiscard]] ErrorCode send_transfer(framing::FrameType type, std::uint32_t stream_id,
+                                        std::span<const std::uint8_t> payload);
   // Sends CLOSE if keys exist, otherwise just closes the socket.
   void close(ErrorCode code);
 
@@ -73,6 +78,12 @@ class Link : public std::enable_shared_from_this<Link> {
 
   // §6.6 incoming message rate; reading pauses once it is reached.
   void set_message_rate_limit(std::size_t per_second) noexcept { max_messages_ = per_second; }
+
+  // Called on the io thread after a write completes while fewer than
+  // kWriteLowWater bytes are queued: the owner may queue more (back-pressure for
+  // bulk data).
+  void set_drain_handler(std::function<void(Link&)> handler) { on_drain_ = std::move(handler); }
+  [[nodiscard]] std::size_t queued_bytes() const noexcept { return queued_bytes_; }
 
   [[nodiscard]] std::uint64_t id() const noexcept { return id_; }
   // CONNECTING is reported as nullopt.
@@ -83,6 +94,7 @@ class Link : public std::enable_shared_from_this<Link> {
   }
   // Remote IP address as text: the rate-limiting source (§4.6).
   [[nodiscard]] const std::string& remote_address() const noexcept { return remote_address_; }
+  [[nodiscard]] std::uint16_t remote_port() const noexcept { return remote_port_; }
 
  private:
   Link(const asio::any_io_executor& ex, EventHandler on_event);
@@ -111,6 +123,9 @@ class Link : public std::enable_shared_from_this<Link> {
   asio::steady_timer timer_;
   EventHandler on_event_;
   std::string remote_address_;
+  std::uint16_t remote_port_ = 0;
+  std::function<void(Link&)> on_drain_;
+  std::size_t queued_bytes_ = 0;
 
   std::optional<connection::Connection> conn_;
   framing::FrameParser parser_;
