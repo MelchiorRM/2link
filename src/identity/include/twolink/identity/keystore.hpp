@@ -99,4 +99,8 @@ class FileKeystore final : public Keystore {
 // nullopt if the environment gives no usable location.
 [[nodiscard]] std::optional<std::filesystem::path> default_data_dir();
 
+// Where received files go by default: the user's Downloads folder
+// (%USERPROFILE%\Downloads on Windows, $HOME/Downloads elsewhere).
+[[nodiscard]] std::optional<std::filesystem::path> default_download_dir();
+
 }  // namespace twolink::identity
