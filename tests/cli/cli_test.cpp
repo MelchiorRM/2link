@@ -184,3 +184,15 @@ TEST_F(ResolvePeer, AmbiguousNameIsRefused) {
 }
 
 }  // namespace
+
+namespace {
+
+TEST(CliArgs, DownloadDir) {
+  const auto c = parse({"chat", "laptop", "--download-dir", "/tmp/in"});
+  ASSERT_TRUE(std::holds_alternative<Command>(c));
+  EXPECT_EQ(std::get<Command>(c).options.download_dir, fs::path("/tmp/in"));
+  EXPECT_TRUE(std::holds_alternative<std::string>(parse({"id", "--download-dir", "/tmp/in"})));
+  EXPECT_TRUE(std::holds_alternative<std::string>(parse({"chat", "laptop", "--download-dir"})));
+}
+
+}  // namespace

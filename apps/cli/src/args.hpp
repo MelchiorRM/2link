@@ -21,6 +21,7 @@ struct Options {
   std::uint16_t port = kDefaultPort;              // --port (TCP)
   std::uint16_t discovery_port = kDefaultDiscoveryPort;  // --discovery-port
   std::optional<std::string> host;                // chat --host
+  std::optional<std::filesystem::path> download_dir;  // chat --download-dir
   bool no_discovery = false;                      // --no-discovery
   bool scan = false;                              // peers --scan
 };
