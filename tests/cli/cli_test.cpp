@@ -1,8 +1,9 @@
-// CLI argument parsing, peer lookup and output sanitizing.
+// CLI argument parsing, chat commands, peer lookup and output sanitizing.
 
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -11,6 +12,7 @@
 
 #include "src/app.hpp"
 #include "src/args.hpp"
+#include "src/chat_commands.hpp"
 #include "src/peers.hpp"
 #include "twolink/crypto/keys.hpp"
 #include "twolink/identity/keystore.hpp"
@@ -184,3 +186,84 @@ TEST_F(ResolvePeer, AmbiguousNameIsRefused) {
 }
 
 }  // namespace
+
+namespace {
+
+TEST(CliArgs, DownloadDir) {
+  const auto c = parse({"chat", "laptop", "--download-dir", "/tmp/in"});
+  ASSERT_TRUE(std::holds_alternative<Command>(c));
+  EXPECT_EQ(std::get<Command>(c).options.download_dir, fs::path("/tmp/in"));
+  EXPECT_TRUE(std::holds_alternative<std::string>(parse({"id", "--download-dir", "/tmp/in"})));
+  EXPECT_TRUE(std::holds_alternative<std::string>(parse({"chat", "laptop", "--download-dir"})));
+}
+
+}  // namespace
+
+// --- chat commands (2link chat) -------------------------------------------------
+
+namespace chat {
+
+using CK = twolink::cli::ChatCommand::Kind;
+using twolink::cli::format_percent;
+using twolink::cli::format_size;
+using twolink::cli::parse_chat_line;
+
+TEST(ChatCommands, MessagesAndEscapes) {
+  EXPECT_EQ(parse_chat_line("hello").kind, CK::kMessage);
+  EXPECT_EQ(parse_chat_line("hello").text, "hello");
+  EXPECT_EQ(parse_chat_line("").kind, CK::kMessage);
+  const auto slash = parse_chat_line("//etc/hosts is a file");
+  EXPECT_EQ(slash.kind, CK::kMessage);
+  EXPECT_EQ(slash.text, "/etc/hosts is a file");
+}
+
+TEST(ChatCommands, Commands) {
+  EXPECT_EQ(parse_chat_line("/quit").kind, CK::kQuit);
+  EXPECT_EQ(parse_chat_line("/help").kind, CK::kHelp);
+  EXPECT_EQ(parse_chat_line("/transfers").kind, CK::kTransfers);
+  EXPECT_EQ(parse_chat_line("/quit now").kind, CK::kInvalid);
+
+  const auto send = parse_chat_line("/send  my report.pdf ");
+  EXPECT_EQ(send.kind, CK::kSend);
+  EXPECT_EQ(send.text, "my report.pdf");
+  // Plain literals: MSVC mis-reads raw strings inside macro arguments (C4129).
+  EXPECT_EQ(parse_chat_line("/send \"C:\\Users\\me\\a b.txt\"").text, "C:\\Users\\me\\a b.txt");
+  EXPECT_EQ(parse_chat_line("/send").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/send \"\"").kind, CK::kInvalid);
+
+  const auto accept = parse_chat_line("/accept 3");
+  EXPECT_EQ(accept.kind, CK::kAccept);
+  EXPECT_EQ(accept.id, 3u);
+  EXPECT_EQ(parse_chat_line("/reject").kind, CK::kReject);
+  EXPECT_FALSE(parse_chat_line("/reject").id);
+  EXPECT_EQ(parse_chat_line("/cancel 4294967295").id, 4294967295u);
+  EXPECT_EQ(parse_chat_line("/cancel 4294967296").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/accept 0").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/accept x").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/accept -1").kind, CK::kInvalid);
+
+  const auto unknown = parse_chat_line("/sned file");
+  EXPECT_EQ(unknown.kind, CK::kInvalid);
+  EXPECT_NE(unknown.text.find("/sned"), std::string::npos);
+}
+
+TEST(ChatCommands, Sizes) {
+  EXPECT_EQ(format_size(0), "0 B");
+  EXPECT_EQ(format_size(1023), "1023 B");
+  EXPECT_EQ(format_size(1024), "1.0 KiB");
+  EXPECT_EQ(format_size(1536), "1.5 KiB");
+  EXPECT_EQ(format_size(5u * 1024 * 1024), "5.0 MiB");
+  EXPECT_EQ(format_size(64ull << 30), "64.0 GiB");
+}
+
+TEST(ChatCommands, Percent) {
+  EXPECT_EQ(format_percent(0, 0), "100%");
+  EXPECT_EQ(format_percent(0, 10), "0%");
+  EXPECT_EQ(format_percent(45, 100), "45%");
+  EXPECT_EQ(format_percent(999, 1000), "99%");  // never 100% before the end
+  EXPECT_EQ(format_percent(1000, 1000), "100%");
+  EXPECT_EQ(format_percent(UINT64_MAX / 2, UINT64_MAX), "50%");  // no overflow
+  EXPECT_EQ(format_percent(UINT64_MAX - 1, UINT64_MAX), "99%");
+}
+
+}  // namespace chat

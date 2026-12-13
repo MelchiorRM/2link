@@ -1,5 +1,6 @@
 // 2link command-line front end (spec v0.1.3, Phase 1).
 
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
@@ -56,5 +57,10 @@ int main(int argc, char** argv) {
   }
   const int code = twolink::cli::run(std::get<twolink::cli::Command>(parsed), std::cout, std::cerr);
   std::cout.flush();
-  return code;
+  std::cerr.flush();
+  // Not a normal return: the stdin reader thread is still blocked in read()
+  // holding stdin's lock, and exit() would wait for that lock while flushing
+  // every stdio stream (glibc), i.e. until the user types another line.
+  // Everything that must be saved is saved by now.
+  std::_Exit(code);
 }

@@ -27,7 +27,8 @@ commands:
   pair                     pair with a listening device found on the LAN
   pair <host>[:port]       pair with the listening device at this address
   peers [--scan]           list paired devices; --scan also lists devices on the LAN
-  chat <peer>              chat with a paired device (name or device ID prefix)
+  chat <peer>              chat and send files to a paired device (name or device
+                           ID prefix); /help inside lists the commands
   version                  show the version
   help                     show this help
 
@@ -37,6 +38,7 @@ options:
   --port <n>               TCP port (default 47821)
   --discovery-port <n>     UDP discovery port (default 47820)
   --host <host>[:port]     chat: connect to this address instead of discovering it
+  --download-dir <dir>     chat: where received files go (default: Downloads)
   --no-discovery           do not announce or listen for announcements
   --data-dir <dir>         where keys and the trust store live
 )";
@@ -90,13 +92,14 @@ std::variant<Command, std::string> parse_args(std::span<const std::string_view> 
       cmd.options.scan = true;
     } else if (a == "--no-discovery") {
       cmd.options.no_discovery = true;
-    } else if (a == "--name" || a == "--data-dir" || a == "--host" || a == "--port" ||
+    } else if (a == "--name" || a == "--data-dir" || a == "--host" || a == "--download-dir" || a == "--port" ||
                a == "--discovery-port") {
       const auto v = value();
       if (!v || v->empty()) return std::string(a) + " needs a value";
       if (a == "--name") cmd.options.name = std::string(*v);
       if (a == "--data-dir") cmd.options.data_dir = std::filesystem::path(std::string(*v));
       if (a == "--host") cmd.options.host = std::string(*v);
+      if (a == "--download-dir") cmd.options.download_dir = std::filesystem::path(std::string(*v));
       if (a == "--port" || a == "--discovery-port") {
         const auto p = parse_port(*v);
         if (!p) return "invalid port: " + std::string(*v);
@@ -151,6 +154,9 @@ std::variant<Command, std::string> parse_args(std::span<const std::string_view> 
   if (listen && cmd.kind != Command::Kind::kPairListen) return "--listen only applies to 'pair'";
   if (cmd.options.scan && cmd.kind != Command::Kind::kPeers) return "--scan only applies to 'peers'";
   if (cmd.options.host && cmd.kind != Command::Kind::kChat) return "--host only applies to 'chat'";
+  if (cmd.options.download_dir && cmd.kind != Command::Kind::kChat) {
+    return "--download-dir only applies to 'chat'";
+  }
   return cmd;
 }
 

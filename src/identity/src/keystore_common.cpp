@@ -130,4 +130,13 @@ std::optional<std::filesystem::path> default_data_dir() {
 #endif
 }
 
+std::optional<std::filesystem::path> default_download_dir() {
+#ifdef _WIN32
+  if (auto home = env("USERPROFILE")) return std::filesystem::path(*home) / "Downloads";
+#else
+  if (auto home = env("HOME")) return std::filesystem::path(*home) / "Downloads";
+#endif
+  return std::nullopt;
+}
+
 }  // namespace twolink::identity
