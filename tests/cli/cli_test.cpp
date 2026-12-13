@@ -226,7 +226,8 @@ TEST(ChatCommands, Commands) {
   const auto send = parse_chat_line("/send  my report.pdf ");
   EXPECT_EQ(send.kind, CK::kSend);
   EXPECT_EQ(send.text, "my report.pdf");
-  EXPECT_EQ(parse_chat_line(R"(/send "C:\Users\me\a b.txt")").text, R"(C:\Users\me\a b.txt)");
+  // Plain literals: MSVC mis-reads raw strings inside macro arguments (C4129).
+  EXPECT_EQ(parse_chat_line("/send \"C:\\Users\\me\\a b.txt\"").text, "C:\\Users\\me\\a b.txt");
   EXPECT_EQ(parse_chat_line("/send").kind, CK::kInvalid);
   EXPECT_EQ(parse_chat_line("/send \"\"").kind, CK::kInvalid);
 
