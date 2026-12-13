@@ -1,0 +1,40 @@
+#pragma once
+
+// What the user types in `2link chat`: messages and slash commands
+// (/send, /accept, /reject, /cancel, /transfers, /help, /quit).
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+
+namespace twolink::cli {
+
+struct ChatCommand {
+  enum class Kind : std::uint8_t {
+    kMessage,    // `text` is the message ("//x" sends "/x")
+    kQuit,
+    kHelp,
+    kSend,       // `text` is the path
+    kAccept,     // `id`: the transfer number, or none for "the only one"
+    kReject,
+    kCancel,
+    kTransfers,
+    kInvalid,    // `text` says what is wrong
+  };
+  Kind kind = Kind::kMessage;
+  std::string text;
+  std::optional<std::uint32_t> id;
+};
+
+[[nodiscard]] ChatCommand parse_chat_line(std::string_view line);
+
+[[nodiscard]] std::string chat_help();
+
+// "512 B", "3.2 KiB", "1.5 MiB", "2.0 GiB".
+[[nodiscard]] std::string format_size(std::uint64_t bytes);
+
+// "45%" of `done` out of `total` (an empty file is 100%).
+[[nodiscard]] std::string format_percent(std::uint64_t done, std::uint64_t total);
+
+}  // namespace twolink::cli
