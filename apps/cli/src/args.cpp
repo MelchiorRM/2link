@@ -27,7 +27,8 @@ commands:
   pair                     pair with a listening device found on the LAN
   pair <host>[:port]       pair with the listening device at this address
   peers [--scan]           list paired devices; --scan also lists devices on the LAN
-  chat <peer>              chat with a paired device (name or device ID prefix)
+  chat <peer>              chat and send files to a paired device (name or device
+                           ID prefix); /help inside lists the commands
   version                  show the version
   help                     show this help
 

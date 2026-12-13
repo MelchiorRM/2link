@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -14,6 +15,7 @@
 
 #include <asio.hpp>
 
+#include "chat_commands.hpp"
 #include "peers.hpp"
 #include "twolink/core/version.hpp"
 #include "twolink/crypto/keys.hpp"
@@ -24,6 +26,7 @@
 #include "twolink/identity/identity.hpp"
 #include "twolink/identity/keystore.hpp"
 #include "twolink/identity/trust_store.hpp"
+#include "twolink/transfer/names.hpp"
 #include "twolink/transport/node.hpp"
 
 namespace twolink::cli {
@@ -174,6 +177,9 @@ class Session {
       }
       if (on_closed) on_closed(c);
     };
+    obs.on_transfer = [this](const DeviceId& from, const transfer::TransferEvent& e) {
+      if (on_transfer) on_transfer(from, e);
+    };
     node_ = std::make_unique<transport::Node>(io_, local.id->key, *local.trust, local.name,
                                               std::move(obs));
   }
@@ -265,6 +271,7 @@ class Session {
   std::function<void(const transport::PeerInfo&)> on_established;
   std::function<void(const transport::ClosedInfo&)> on_closed;
   std::function<void(std::optional<std::string>)> on_line;
+  std::function<void(const DeviceId&, const transfer::TransferEvent&)> on_transfer;
 
  private:
   void on_sas(const transport::SasPrompt& p) {
@@ -578,6 +585,42 @@ int cmd_peers(const Options& opts, std::ostream& out, std::ostream& err) {
   return kExitOk;
 }
 
+// --- file transfer in chat ---------------------------------------------------------
+
+std::string state_text(const transfer::TransferInfo& t) {
+  const bool send = t.direction == transfer::Direction::kSend;
+  switch (t.state) {
+    case transfer::TransferState::kOffered: return send ? "waiting for the other device" : "waiting for /accept";
+    case transfer::TransferState::kQueued: return "queued";
+    case transfer::TransferState::kHashes: return "starting";
+    case transfer::TransferState::kChunks: return send ? "sending" : "receiving";
+    case transfer::TransferState::kFinishing: return "finishing";
+  }
+  return "";
+}
+
+std::string failure_text(const transfer::TransferEvent& e) {
+  if (e.connection_lost) return "connection lost";
+  std::string text(transfer::to_string(e.reason));
+  if (e.by_peer) text += " by the other device";
+  return text;
+}
+
+// The transfers a command without a number could mean.
+std::vector<std::uint32_t> candidates(const std::vector<transfer::TransferInfo>& all, bool incoming_offers_only) {
+  std::vector<std::uint32_t> ids;
+  for (const auto& t : all) {
+    if (incoming_offers_only && (t.direction != transfer::Direction::kReceive ||
+                                 t.state != transfer::TransferState::kOffered)) {
+      continue;
+    }
+    ids.push_back(t.stream_id);
+  }
+  return ids;
+}
+
+constexpr auto kProgressInterval = 5s;
+
 int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, std::ostream& err) {
   auto local = open_local(opts, err);
   if (!local) return kExitFailed;
@@ -592,6 +635,11 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
   const std::string name = printable(m.matches.front()->name);
 
   Session s(*local, opts, out, err);
+  std::optional<fs::path> downloads = opts.download_dir ? opts.download_dir : identity::default_download_dir();
+  if (!downloads) {
+    err << "warning: no Downloads folder found; incoming files will be declined (use --download-dir)\n";
+  }
+  s.node().set_transfer_settings(transport::TransferSettings{true, downloads.value_or(fs::path{})});
   const bool listening = s.listen();  // the peer may connect to us instead
   s.start_discovery(listening ? s.node().port() : opts.port);
   std::optional<asio::ip::tcp::endpoint> fixed;
@@ -606,7 +654,8 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
   bool connected = false;
   bool quitting = false;
   std::optional<transport::LinkId> attempt;
-  out << "Looking for \"" << name << "\" (" << label(peer) << ")... type /quit to leave." << std::endl;
+  out << "Looking for \"" << name << "\" (" << label(peer) << ")... type /help for commands, /quit to leave."
+      << std::endl;
 
   asio::steady_timer retry(s.io());
   std::function<void()> try_connect = [&] {
@@ -641,21 +690,133 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
           << std::endl;
     }
   };
+  s.on_transfer = [&](const DeviceId& from, const transfer::TransferEvent& e) {
+    if (from != peer) return;
+    const std::string file = "#" + std::to_string(e.stream_id) + " \"" + printable(e.name) + "\"";
+    using K = transfer::TransferEvent::Kind;
+    switch (e.kind) {
+      case K::kOffered:
+        out << "[" << name << "] offers " << file << " (" << format_size(e.size) << "). /accept "
+            << e.stream_id << " or /reject " << e.stream_id << std::endl;
+        return;
+      case K::kAccepted: out << "(" << file << " accepted, sending)" << std::endl; return;
+      case K::kCompleted:
+        if (e.direction == transfer::Direction::kReceive) {
+          out << "(received " << file << ", saved as " << printable(e.final_path) << ")" << std::endl;
+        } else {
+          out << "(sent " << file << ")" << std::endl;
+        }
+        return;
+      case K::kFailed:
+        if (e.stream_id == 0) {  // failed before it was offered
+          out << "(\"" << printable(e.name) << "\" not sent: " << failure_text(e) << ")" << std::endl;
+        } else {
+          out << "(" << file << " failed: " << failure_text(e) << ")" << std::endl;
+        }
+        return;
+    }
+  };
+
+  // Progress of running transfers, when it changed.
+  asio::steady_timer progress(s.io());
+  std::map<std::uint32_t, std::uint64_t> shown;
+  std::function<void()> show_progress = [&] {
+    std::map<std::uint32_t, std::uint64_t> now;
+    for (const auto& t : s.node().transfers(peer)) {
+      if (t.state != transfer::TransferState::kChunks) continue;
+      now[t.stream_id] = t.bytes_done;
+      const auto it = shown.find(t.stream_id);
+      if (it != shown.end() && it->second == t.bytes_done) continue;
+      out << "(#" << t.stream_id << " \"" << printable(t.name) << "\" " << format_percent(t.bytes_done, t.size)
+          << ", " << format_size(t.bytes_done) << " of " << format_size(t.size) << ")" << std::endl;
+    }
+    shown = std::move(now);
+    progress.expires_after(kProgressInterval);
+    progress.async_wait([&](const std::error_code& ec) {
+      if (!ec && !quitting) show_progress();
+    });
+  };
+  progress.expires_after(kProgressInterval);
+  progress.async_wait([&](const std::error_code& ec) {
+    if (!ec && !quitting) show_progress();
+  });
+
+  // A command without a number means the only transfer it can apply to.
+  auto pick = [&](std::optional<std::uint32_t> id, bool offers_only, const char* command) {
+    if (id) return id;
+    const auto ids = candidates(s.node().transfers(peer), offers_only);
+    if (ids.size() == 1) return std::optional<std::uint32_t>{ids.front()};
+    if (ids.empty()) {
+      out << (offers_only ? "(no incoming offer)" : "(no transfers)") << std::endl;
+    } else {
+      out << "(give the transfer number, e.g. " << command << " " << ids.front()
+          << "; /transfers lists them)" << std::endl;
+    }
+    return std::optional<std::uint32_t>{};
+  };
+
   s.on_line = [&](std::optional<std::string> line) {
-    if (!line || *line == "/quit") {
-      quitting = true;
-      retry.cancel();
-      s.node().disconnect(peer);
-      s.finish(kExitOk, 300ms);
-      return;
+    const ChatCommand c = line ? parse_chat_line(*line) : ChatCommand{ChatCommand::Kind::kQuit, {}, {}};
+    using K = ChatCommand::Kind;
+    switch (c.kind) {
+      case K::kQuit:
+        quitting = true;
+        retry.cancel();
+        progress.cancel();
+        for (const auto& t : s.node().transfers(peer)) static_cast<void>(s.node().cancel_transfer(peer, t.stream_id));
+        s.node().disconnect(peer);
+        s.finish(kExitOk, 300ms);
+        return;
+      case K::kHelp: out << chat_help() << std::flush; return;
+      case K::kInvalid: out << "(" << c.text << ")" << std::endl; return;
+      case K::kMessage: {
+        if (c.text.empty()) return;
+        if (!s.node().connected(peer)) {
+          out << "(not connected; message not sent)" << std::endl;
+          return;
+        }
+        const ErrorCode e = s.node().send_message(peer, c.text);
+        if (e != ErrorCode::kNoError) out << "(not sent: " << to_string(e) << ")" << std::endl;
+        return;
+      }
+      case K::kSend: {
+        const fs::path path = transfer::path_from_utf8(c.text);
+        const auto r = s.node().send_file(peer, path);
+        if (r == transport::SendResult::kStarted) {
+          out << "(preparing \"" << printable(c.text) << "\")" << std::endl;
+        } else {
+          out << "(not sent: " << transport::to_string(r) << ")" << std::endl;
+        }
+        return;
+      }
+      case K::kAccept:
+      case K::kReject: {
+        const auto id = pick(c.id, true, c.kind == K::kAccept ? "/accept" : "/reject");
+        if (!id) return;
+        const bool ok = c.kind == K::kAccept ? s.node().accept_transfer(peer, *id)
+                                             : s.node().reject_transfer(peer, *id);
+        if (!ok) out << "(no incoming offer #" << *id << ")" << std::endl;
+        return;
+      }
+      case K::kCancel: {
+        const auto id = pick(c.id, false, "/cancel");
+        if (id && !s.node().cancel_transfer(peer, *id)) out << "(no transfer #" << *id << ")" << std::endl;
+        return;
+      }
+      case K::kTransfers: {
+        const auto all = s.node().transfers(peer);
+        const std::size_t preparing = s.node().preparing(peer);
+        if (all.empty() && preparing == 0) out << "(no transfers)\n";
+        for (const auto& t : all) {
+          out << "  #" << t.stream_id << (t.direction == transfer::Direction::kSend ? "  to    " : "  from  ")
+              << "\"" << printable(t.name) << "\"  " << format_size(t.size) << "  "
+              << format_percent(t.bytes_done, t.size) << "  " << state_text(t) << "\n";
+        }
+        if (preparing != 0) out << "  " << preparing << " file(s) being prepared\n";
+        out << std::flush;
+        return;
+      }
     }
-    if (line->empty()) return;
-    if (!s.node().connected(peer)) {
-      out << "(not connected; message not sent)" << std::endl;
-      return;
-    }
-    const ErrorCode e = s.node().send_message(peer, *line);
-    if (e != ErrorCode::kNoError) out << "(not sent: " << to_string(e) << ")" << std::endl;
   };
   try_connect();
   read_stdin(s.io(), [&](std::optional<std::string> line) { s.on_input(std::move(line)); });
