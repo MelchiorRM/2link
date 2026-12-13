@@ -74,6 +74,16 @@ Then chat. Each side finds the other on the LAN, or use `--host`:
 2link peers [--scan]          # paired devices; --scan lists devices on the LAN
 ```
 
+Inside `chat`, send files (both devices need 2link 0.2 or later):
+
+```text
+/send <file>       offer a file; the other side sees its name and size
+/accept [n]        accept incoming transfer n (saved in Downloads, or --download-dir)
+/reject [n]        decline it
+/cancel [n]        stop a transfer in either direction
+/transfers         list transfers and their progress
+```
+
 TCP port 47821 and UDP port 47820 must be reachable on the LAN. To try it on
 one machine, give each instance its own `--data-dir` and `--port`. For a full
 walkthrough with two PCs (build, firewall, pairing, troubleshooting), see
