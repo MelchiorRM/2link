@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
   "name": "twolink",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "builtin-baseline": "9fa95bf687fa6ae7f2da0673a8067e5fc1515c27",
   "dependencies": [
     "asio",
