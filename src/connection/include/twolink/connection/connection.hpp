@@ -167,6 +167,12 @@ class Connection {
   // on a bulk connection, kInternalError if not established.
   [[nodiscard]] ErrorCode send_message(std::string_view text, Clock::time_point now, Bytes& out);
 
+  // ESTABLISHED, primary connection we responded to: ask the peer to open the
+  // bulk connection (spec v0.2.1 §6.4). kInvalidStream on a bulk connection or
+  // as the primary's initiator, kInternalError if not established. Received,
+  // it is a kFrame event of type kBulkRequest.
+  [[nodiscard]] ErrorCode send_bulk_request(Clock::time_point now, Bytes& out);
+
   // ESTABLISHED, bulk only: a transfer frame (spec v0.2 §3.3) on stream >= 2.
   // kInvalidStream on a primary connection or for a non-transfer type or
   // stream, kFrameTooLarge for a payload over the frame limit, kInternalError
