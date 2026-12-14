@@ -30,6 +30,7 @@ add_executable(twolink_tests
   discovery/service_test.cpp
   cli/cli_test.cpp
   integration/integration_test.cpp
+  integration/transfer_test.cpp
   framing/frame_parser_test.cpp
   transfer/hash_test.cpp
   transfer/payloads_test.cpp
