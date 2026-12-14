@@ -430,6 +430,27 @@ TEST(Connection, TransferFramesFlowOnBulk) {  // spec v0.2 §3.3, §6.4
   EXPECT_EQ(p.cb->state(), State::kEstablished);
 }
 
+TEST(Connection, BulkRequestGoesFromThePrimaryResponder) {  // spec v0.2.1 §6.4
+  Pair p;
+  established(p);
+  static_cast<void>(p.ca->take_events());
+  static_cast<void>(p.cb->take_events());
+  EXPECT_EQ(p.ca->send_bulk_request(kT0, p.a_out), ErrorCode::kInvalidStream);  // initiator
+  ASSERT_EQ(p.cb->send_bulk_request(kT0, p.b_out), ErrorCode::kNoError);
+  run(p);
+  auto ea = p.ca->take_events();
+  ASSERT_EQ(ea.size(), 1u);
+  EXPECT_EQ(ea[0].kind, Event::Kind::kFrame);
+  EXPECT_EQ(ea[0].type, FrameType::kBulkRequest);
+  EXPECT_EQ(p.ca->state(), State::kEstablished);
+
+  Pair q;
+  start(q, HandshakeKind::kReconnect, ConnectionRole::kBulk);
+  run(q);
+  ASSERT_EQ(q.cb->state(), State::kEstablished);
+  EXPECT_EQ(q.cb->send_bulk_request(kT0, q.b_out), ErrorCode::kInvalidStream);  // not on bulk
+}
+
 TEST(Connection, NoTransferFramesOnPrimary) {
   Pair p;
   established(p);

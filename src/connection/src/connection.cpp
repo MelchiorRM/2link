@@ -281,6 +281,18 @@ void Connection::on_keyed_frame(FrameType type, std::uint32_t stream_id, const B
       return;
     case FrameType::kRekey:
       return;  // consumed by the session
+    case FrameType::kBulkRequest: {
+      // §6.4 (v0.2.1): primary only (checked above), from its responder.
+      if (!plaintext.empty() || noise_role_ != crypto::Role::kInitiator) {
+        fail_keyed(ErrorCode::kProtocolError, now, out);
+        return;
+      }
+      Event e{Event::Kind::kFrame};
+      e.type = type;
+      e.stream_id = stream_id;
+      events_.push_back(std::move(e));
+      return;
+    }
     case FrameType::kPairConfirm:
       if (!plaintext.empty() || peer_confirmed_) {
         fail_keyed(ErrorCode::kProtocolError, now, out);
@@ -344,6 +356,15 @@ ErrorCode Connection::send_message(std::string_view text, Clock::time_point now,
   return send(FrameType::kMsg, kMessagingStream, encode_msg(text), now, out)
              ? ErrorCode::kNoError
              : ErrorCode::kInternalError;
+}
+
+ErrorCode Connection::send_bulk_request(Clock::time_point now, Bytes& out) {
+  if (state_ != State::kEstablished) return ErrorCode::kInternalError;
+  if (role_ != ConnectionRole::kPrimary || noise_role_ != crypto::Role::kResponder) {
+    return ErrorCode::kInvalidStream;
+  }
+  return send(FrameType::kBulkRequest, kControlStream, {}, now, out) ? ErrorCode::kNoError
+                                                                     : ErrorCode::kInternalError;
 }
 
 ErrorCode Connection::send_transfer(FrameType type, std::uint32_t stream_id,

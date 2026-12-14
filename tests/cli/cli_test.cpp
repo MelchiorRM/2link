@@ -266,4 +266,14 @@ TEST(ChatCommands, Percent) {
   EXPECT_EQ(format_percent(UINT64_MAX - 1, UINT64_MAX), "99%");
 }
 
+TEST(ChatCommands, DurationAndRate) {
+  using twolink::cli::format_duration;
+  using twolink::cli::format_rate;
+  EXPECT_EQ(format_duration(0.04), "0.0 s");
+  EXPECT_EQ(format_duration(3.25), "3.2 s");
+  EXPECT_EQ(format_duration(245.0), "4 min 05 s");
+  EXPECT_EQ(format_rate(100u * 1024 * 1024, 2.0), "50.0 MiB/s");
+  EXPECT_EQ(format_rate(10, 0.0), "-");
+}
+
 }  // namespace chat

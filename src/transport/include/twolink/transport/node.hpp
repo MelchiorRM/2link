@@ -13,8 +13,10 @@
 //   same initiator, the newer one wins (the older is presumed stale). A bulk
 //   connection needs an established primary; closing the primary closes it.
 // - File transfer (spec v0.2 §3.3): every bulk connection gets a
-//   transfer::Engine. send_file() hashes the file on a worker thread, opens the
-//   bulk connection if needed (to the peer's TCP_PORT, §6.4) and offers it.
+//   transfer::Engine. send_file() hashes the file on a worker thread, gets the
+//   bulk connection if needed and offers the file. Only the primary connection's
+//   initiator opens the bulk connection, to the primary's address; the other
+//   side asks for it with BULK_REQUEST (spec v0.2.1 §6.4).
 //   The engine's output is pulled whenever the bulk link's write queue runs
 //   low, so file data is read no faster than the network takes it.
 //
@@ -84,19 +86,27 @@ struct NodeObserver {
   std::function<void(const identity::DeviceId&, const transfer::TransferEvent&)> on_transfer;
 };
 
+// §6.5 BULK_REQUEST_TIMEOUT (v0.2.1): files waiting for a requested bulk
+// connection fail after this long.
+inline constexpr Clock::duration kBulkRequestTimeout = std::chrono::seconds(15);
+
 struct TransferSettings {
   // false: do not announce FILE_TRANSFER, so peers treat us like a v0.1
   // device and send no offers (§3.3.1).
   bool enabled = true;
   std::filesystem::path download_dir;  // empty: every offer is rejected (IO_ERROR)
   std::uint64_t max_file_size = transfer::kMaxFileSize;
+  // Tests only: sees (and may alter) every outgoing transfer frame after the
+  // engine made it, i.e. after the sender's own checks, to play a sender that
+  // corrupts data. Empty in the application.
+  std::function<void(transfer::OutFrame&)> outgoing_frame_hook{};
 };
 
 enum class SendResult : std::uint8_t {
   kStarted,       // hashing; the offer follows (or an on_transfer kFailed)
   kNotConnected,  // no established primary connection to the peer
   kPeerTooOld,    // the peer did not announce FILE_TRANSFER
-  kNoAddress,     // no address to open the bulk connection to
+  kNoAddress,     // no address to open the bulk connection to (not expected)
   kNotFound,
   kNotRegular,
   kBadName,       // the file name is not valid UTF-8
@@ -175,11 +185,14 @@ class Node {
   struct PeerLinks {
     LinkId primary = 0;
     LinkId bulk = 0;
-    // From the primary handshake.
+    // From the primary connection.
     bool file_transfer = false;
+    bool primary_initiator = false;  // we dialed it, so we open the bulk connection
     std::optional<asio::ip::tcp::endpoint> bulk_endpoint;
     // Our outgoing bulk connection while it is being set up.
     LinkId bulk_attempt = 0;
+    // We sent BULK_REQUEST and wait for the peer's bulk connection.
+    std::shared_ptr<asio::steady_timer> bulk_request_timer;
     // The engine of the established bulk connection `engine_link`.
     std::unique_ptr<transfer::Engine> engine;
     LinkId engine_link = 0;
@@ -206,10 +219,14 @@ class Node {
   // File transfer.
   void on_prepared(const identity::DeviceId& peer, std::string name, std::uint64_t size,
                    std::optional<PreparedOffer> prepared, std::uint64_t worker);
+  // Opens the bulk connection, or asks the peer to (BULK_REQUEST).
   void ensure_bulk(const identity::DeviceId& peer);
+  // Dials the bulk connection (we initiated the primary).
+  void open_bulk(const identity::DeviceId& peer);
   void start_engine(const identity::DeviceId& peer, Link& link);
   void submit_waiting(const identity::DeviceId& peer);
-  void fail_waiting(const identity::DeviceId& peer, bool connection_lost);
+  void fail_waiting(const identity::DeviceId& peer, bool connection_lost,
+                    transfer::TransferReason reason = transfer::TransferReason::kCancelled);
   // Delivers engine events, pulls frames into the bulk link, re-arms the timer.
   void after_engine(const identity::DeviceId& peer);
   void report(const identity::DeviceId& peer, const transfer::TransferEvent& event);

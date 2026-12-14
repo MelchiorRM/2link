@@ -35,6 +35,7 @@ enum class FrameType : std::uint8_t {
   kPong = 0x05,
   kRekey = 0x06,
   kClose = 0x07,
+  kBulkRequest = 0x08,  // v0.2.1
 
   kMsg = 0x10,
   kMsgAck = 0x11,
@@ -54,7 +55,7 @@ enum class FrameType : std::uint8_t {
 };
 
 [[nodiscard]] constexpr bool is_known_frame_type(std::uint8_t raw) noexcept {
-  return (raw >= 0x01 && raw <= 0x07) || (raw >= 0x10 && raw <= 0x13) ||
+  return (raw >= 0x01 && raw <= 0x08) || (raw >= 0x10 && raw <= 0x13) ||
          (raw >= 0x20 && raw <= 0x29);
 }
 

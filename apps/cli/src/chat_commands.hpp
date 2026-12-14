@@ -37,4 +37,8 @@ struct ChatCommand {
 // "45%" of `done` out of `total` (an empty file is 100%).
 [[nodiscard]] std::string format_percent(std::uint64_t done, std::uint64_t total);
 
+// "3.2 s" / "4 min 05 s" and "132.4 MiB/s" for a finished transfer (P2/P3).
+[[nodiscard]] std::string format_duration(double seconds);
+[[nodiscard]] std::string format_rate(std::uint64_t bytes, double seconds);
+
 }  // namespace twolink::cli

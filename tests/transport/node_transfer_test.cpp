@@ -5,9 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 
+#include "test_files.hpp"
 #include "test_node.hpp"
 #include "twolink/transfer/names.hpp"
 
@@ -21,30 +20,7 @@ using twolink::transport::TransferSettings;
 
 using Kind = TransferEvent::Kind;
 
-std::vector<char> pattern(std::size_t size) {
-  std::vector<char> data(size);
-  for (std::size_t i = 0; i < size; ++i) data[i] = static_cast<char>((i * 131 + i / 7) & 0xFF);
-  return data;
-}
-
-fs::path write_file(const fs::path& path, std::size_t size) {
-  fs::create_directories(path.parent_path());
-  const auto data = pattern(size);
-  std::ofstream(path, std::ios::binary).write(data.data(), static_cast<std::streamsize>(data.size()));
-  return path;
-}
-
-std::vector<char> read_file(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
-const TransferEvent* find(const TestNode& n, Kind kind) {
-  for (const auto& e : n.transfers) {
-    if (e.kind == kind) return &e;
-  }
-  return nullptr;
-}
+const TransferEvent* find(const TestNode& n, Kind kind) { return find_event(n, kind); }
 
 std::size_t bulk_links(const TestNode& n) {
   return static_cast<std::size_t>(std::count_if(n.established.begin(), n.established.end(),
@@ -82,28 +58,35 @@ TEST_F(NodeTest, SendFileEndToEnd) {  // §3.3.1
   EXPECT_EQ(find(b, Kind::kFailed), nullptr);
 }
 
-TEST_F(NodeTest, BulkGoesToThePeersTcpPort) {  // §4.3 TCP_PORT, §6.4
+TEST_F(NodeTest, PrimaryResponderAsksForTheBulkConnection) {  // v0.2.1 §6.4 BULK_REQUEST
   TestNode a(io_, "alpha");
   TestNode b(io_, "beta");
-  a.listen();
+  a.listen();  // b does not listen: a could not dial it
   pair(a, b);
   receive_into(b);
   const fs::path src = write_file(a.dir / "out" / "small.txt", 100);
 
-  // b dialed a and does not listen: a only knows b's ephemeral source port.
-  EXPECT_EQ(a.node->send_file(b.id(), src), SendResult::kNoAddress);
-
-  // Once b listens, its next handshake carries TCP_PORT and a can reach it.
-  b.node->disconnect(a.id());
-  ASSERT_TRUE(run_until([&] { return !a.node->connected(b.id()) && !b.node->connected(a.id()); }));
-  b.listen();
-  ASSERT_TRUE(b.node->reconnect(a.id(), a.endpoint()));
-  ASSERT_TRUE(run_until([&] { return a.node->connected(b.id()) && b.node->connected(a.id()); }));
+  // a responded to the primary connection, so b (its initiator) opens the bulk one.
   ASSERT_EQ(a.node->send_file(b.id(), src), SendResult::kStarted);
   ASSERT_TRUE(run_until([&] { return find(b, Kind::kOffered) != nullptr; }));
+  EXPECT_EQ(bulk_links(a), 1u);
   ASSERT_TRUE(b.node->accept_transfer(a.id(), find(b, Kind::kOffered)->stream_id));
   ASSERT_TRUE(run_until([&] { return find(b, Kind::kCompleted) && find(a, Kind::kCompleted); }));
   EXPECT_EQ(read_file(twolink::transfer::path_from_utf8(find(b, Kind::kCompleted)->final_path)), pattern(100));
+}
+
+TEST_F(NodeTest, BulkFromThePrimaryResponderIsRefused) {  // v0.2.1 §6.4
+  TestNode a(io_, "alpha");
+  TestNode b(io_, "beta");
+  a.listen();
+  b.listen();
+  pair(a, b);  // b initiated the primary
+  const std::size_t before = b.closed_with(ErrorCode::kProtocolError);
+  ASSERT_TRUE(a.node->reconnect(b.id(), b.endpoint(), ConnectionRole::kBulk));
+  ASSERT_TRUE(run_until([&] { return b.closed_with(ErrorCode::kProtocolError) > before; }));
+  EXPECT_FALSE(a.node->bulk_link(b.id()));
+  EXPECT_FALSE(b.node->bulk_link(a.id()));
+  EXPECT_TRUE(a.node->connected(b.id()));  // the primary is unaffected
 }
 
 TEST_F(NodeTest, RejectedOfferFailsOnTheSender) {  // §3.3.2

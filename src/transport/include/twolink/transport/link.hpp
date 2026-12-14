@@ -67,6 +67,8 @@ class Link : public std::enable_shared_from_this<Link> {
   void confirm_sas();
   void reject_sas();
   [[nodiscard]] ErrorCode send_message(std::string_view text);
+  // Primary connections we responded to: BULK_REQUEST (spec v0.2.1 §6.4).
+  [[nodiscard]] ErrorCode send_bulk_request();
   // Bulk connections: a transfer frame (connection::Connection::send_transfer).
   [[nodiscard]] ErrorCode send_transfer(framing::FrameType type, std::uint32_t stream_id,
                                         std::span<const std::uint8_t> payload);
