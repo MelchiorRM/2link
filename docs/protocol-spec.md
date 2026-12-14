@@ -1,4 +1,4 @@
-# 2Link Protocol Specification v0.2
+# 2Link Protocol Specification v0.2.1
 
 Status: **draft** (2026-12-06). Applies to protocol version `1` (V1: LAN, direct
 TCP). v0.1 was frozen on 2026-11-27; the Noise library proof-of-concept confirmed
@@ -11,6 +11,12 @@ written (section 3.3), the `FILE_TRANSFER` feature bit and `TCP_PORT` tag (secti
 and limits (sections 6.5, 6.6) and transfer reason codes (section 7.3). Frames,
 handshake, session and discovery are unchanged, so v0.2 and v0.1 peers still pair
 and chat; a v0.2 peer does not offer files to a v0.1 peer.
+
+v0.2.1 (2026-12-14) changes who opens the bulk connection (section 6.4): always the
+initiator of the primary connection, asked by the other device with a new
+`BULK_REQUEST` control frame (section 3.1). In v0.2, both devices could open one at
+the same moment; transfers then started on both connections and failed when the
+duplicate was closed.
 
 v0.1.1 (2026-11-27) is an erratum to v0.1: encrypted frames are limited to the Noise
 message size of 65 535 bytes (section 2.1, section 11). Nothing else changes.
@@ -142,6 +148,7 @@ A frame is either **plaintext** (no tag, before session keys exist) or
 | `0x05` | `PONG` | yes | `nonce: u64` (echo of `PING`) |
 | `0x06` | `REKEY` | yes | empty |
 | `0x07` | `CLOSE` | yes | `code: u16, reason_len: u16, reason: [reason_len] u8` (UTF-8, `reason_len <= 256`) |
+| `0x08` | `BULK_REQUEST` | yes | empty (v0.2.1): open the bulk connection, section 6.4 |
 
 ### 3.2 Messaging (stream 1)
 
@@ -190,7 +197,7 @@ Value `0x00` and all unlisted values are invalid in v0.2.
 #### 3.3.1 Overview
 
 One file is one transfer, and one transfer is one stream. Transfers run on the bulk
-connection (section 6.4); the sender opens one with IK if none exists. A peer that
+connection (section 6.4), opened when the first file is offered. A peer that
 did not announce `FEATURES` bit `FILE_TRANSFER` on its primary connection (section
 4.3) MUST NOT be sent a `TRANSFER_OFFER`, and a bulk connection is not opened to it.
 
@@ -421,7 +428,7 @@ tag: u8 | len: u16 | value: [len] u8     (repeated)
 | `0x01` | `DEVICE_NAME` | UTF-8, 1..64 bytes | Required |
 | `0x02` | `ROLE` | u8: `0` primary, `1` bulk | Required |
 | `0x03` | `FEATURES` | u32 bitmask | Optional; absent means `0` |
-| `0x04` | `TCP_PORT` | u16, not `0` | Optional (v0.2): the port on which the device accepts connections |
+| `0x04` | `TCP_PORT` | u16, not `0` | Optional (v0.2): the port on which the device accepts connections. Informational since v0.2.1 (the bulk connection reuses the primary's address) |
 
 `FEATURES` bits (v0.2). Unknown bits MUST be ignored.
 
@@ -683,7 +690,7 @@ V1 uses up to two TCP connections per paired peer:
 | Handshake | XX (pairing) or IK | IK only |
 | `ROLE` | `0` | `1` |
 | Streams | 0 (control), 1 (messaging) | 0 (`PING`, `PONG`, `REKEY`, `CLOSE` only), transfer streams |
-| Opened | First | Only while a primary connection to the same `device_id` is `ESTABLISHED`; by the first side to offer a file (section 3.3.1) |
+| Opened | First | Only while a primary connection to the same `device_id` is `ESTABLISHED`; only by that primary connection's initiator, when either side has a file to offer (section 3.3.1) |
 
 - Each connection runs its own handshake and has its own keys and `conn_id`.
 - The initiator's `ROLE` decides the connection role. The responder sends the same
@@ -694,10 +701,20 @@ V1 uses up to two TCP connections per paired peer:
   the connection whose initiator has the lexicographically lower `device_id` is
   kept; the other is closed with `DUPLICATE_CONNECTION`.
 - Closing the primary connection closes the bulk connection.
-- To open a bulk connection, a device connects to the peer's IP address on the
-  primary connection, at the peer's `TCP_PORT` (section 4.3). Without one it uses
-  the port the primary connection was made to, if it initiated the primary, or else
-  the port from discovery (section 8.1).
+- Only the initiator of the primary connection opens the bulk connection, to the
+  same address and port the primary connection was made to: that address is known
+  to be reachable. The responder of the primary connection that needs a bulk
+  connection sends `BULK_REQUEST` on the primary connection's stream 0 instead, and
+  waits up to `BULK_REQUEST_TIMEOUT` for it. On `BULK_REQUEST`, the initiator opens
+  the bulk connection unless one is established or being opened.
+- `BULK_REQUEST` is valid only on a primary connection, only from its responder,
+  and only to a peer that announced `FILE_TRANSFER` (section 4.3); otherwise it is
+  fatal (`PROTOCOL_ERROR`). A bulk connection whose initiator is not the initiator
+  of the primary connection is closed with `PROTOCOL_ERROR`.
+- Because one device opens it, a bulk connection is never duplicated by both
+  devices dialing at once; the tie-break above applies to primary connections. A
+  bulk connection opened again by the same device (after the first was lost)
+  replaces the older one, as for primaries.
 
 ### 6.5 Timers
 
@@ -712,6 +729,7 @@ V1 uses up to two TCP connections per paired peer:
 | `CLOSE_LINGER` | 1 s | Maximum drain time in `CLOSING` |
 | `OFFER_TIMEOUT` | 300 s | Unanswered offer rejected (`TRANSFER_TIMEOUT`), section 3.3.2 |
 | `TRANSFER_STALL_TIMEOUT` | 60 s | Accepted transfer with no progress cancelled (`TRANSFER_TIMEOUT`), section 3.3.5 |
+| `BULK_REQUEST_TIMEOUT` | 15 s | Files waiting for a requested bulk connection fail (section 6.4) |
 
 ### 6.6 Per-peer resource limits
 
@@ -894,6 +912,16 @@ mDNS may replace UDP broadcast in a later version.
 
 ## 12. Decided in v0.2
 
+- **The primary's initiator opens the bulk connection (v0.2.1, 2026-12-14).** Found
+  by the Phase 2 integration tests: when both devices offered a file before any
+  bulk connection existed, both dialed one, transfers started on both, and the
+  duplicate rule then closed one and failed its transfers. Letting one device
+  dial removes the race. The primary's initiator is chosen because it has already
+  reached the other device, which also matters when only one direction can
+  connect (NAT, firewalls). Keeping the losing connection until its transfers
+  finish was the alternative; it needs two engines per peer and still dials in
+  whichever direction the first sender has.
+
 - **Hash list after acceptance (2026-12-06).** The offer carries only the Merkle
   root, so it fits one frame for any file size. The leaf hashes follow in
   `HASH_LIST` frames (32 bytes per 256 KiB chunk, 256 KiB for a 2 GiB file), and
@@ -912,6 +940,8 @@ mDNS may replace UDP broadcast in a later version.
   carries the listening port, but discovery can be off (`--no-discovery`). The new
   optional tag gives the port inside the authenticated handshake; v0.1 peers ignore
   it.
+  Since v0.2.1 the bulk connection is opened by the primary's initiator, which
+  already knows the address, so the tag is no longer needed for it.
 - **No resume in Phase 2 (2026-12-06).** A lost bulk connection fails its transfers
   and deletes partial files; Phase 3 adds `TRANSFER_RESUME` and keeps them.
 - **Transfer reason codes from `0x0100` (2026-12-06),** separate from connection
