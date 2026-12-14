@@ -606,6 +606,18 @@ std::string failure_text(const transfer::TransferEvent& e) {
   return text;
 }
 
+// How a transfer that did not complete ended: "rejected", "cancelled by the
+// other device", "failed: timed out"...
+std::string ending_text(const transfer::TransferEvent& e) {
+  if (!e.connection_lost && (e.reason == transfer::TransferReason::kDeclined ||
+                             e.reason == transfer::TransferReason::kCancelled)) {
+    std::string text = e.reason == transfer::TransferReason::kDeclined ? "rejected" : "cancelled";
+    if (e.by_peer) text += " by the other device";
+    return text;
+  }
+  return "failed: " + failure_text(e);
+}
+
 // The transfers a command without a number could mean.
 std::vector<std::uint32_t> candidates(const std::vector<transfer::TransferInfo>& all, bool incoming_offers_only) {
   std::vector<std::uint32_t> ids;
@@ -726,7 +738,7 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         if (e.stream_id == 0) {  // failed before it was offered
           out << "(\"" << printable(e.name) << "\" not sent: " << failure_text(e) << ")" << std::endl;
         } else {
-          out << "(" << file << " failed: " << failure_text(e) << ")" << std::endl;
+          out << "(" << file << " " << ending_text(e) << ")" << std::endl;
         }
         return;
     }
