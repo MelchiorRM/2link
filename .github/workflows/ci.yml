@@ -1,8 +1,20 @@
 name: CI
+# Pull requests are tested on their merge result (refs/pull/N/merge), so a
+# merge to main is not built again, except when the dependencies change: the
+# vcpkg cache saved on main is the only one every pull request can restore.
+# Run it by hand with workflow_dispatch.
 on:
   push:
     branches: [main]
+    paths: ['vcpkg.json', '.github/actions/**']
   pull_request:
+    paths-ignore: ['docs/**', '**.md', 'LICENSE', '.gitignore']
+  workflow_dispatch:
+
+# A new push to the same pull request cancels its older run.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   linux:
@@ -46,36 +58,3 @@ jobs:
           name: 2link-windows-x64
           path: build/msvc/apps/cli/Release/2link.exe
           if-no-files-found: error
-
-  fuzz:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - uses: ./.github/actions/setup-vcpkg
-      - name: Install Clang and libFuzzer runtime
-        run: sudo apt-get update && sudo apt-get install -y clang libclang-rt-dev
-      - name: Configure
-        run: cmake --preset fuzz
-      - name: Build
-        run: cmake --build --preset fuzz -j --target fuzz_frame_parser fuzz_handshake_payload fuzz_announcement
-      - name: Fuzz frame parser (60 s)
-        run: |
-          mkdir -p corpus-work
-          ./build/fuzz/tests/fuzz/fuzz_frame_parser -max_total_time=60 -max_len=8192 \
-            corpus-work tests/fuzz/corpus
-      - name: Fuzz handshake payload decoder (30 s)
-        run: |
-          mkdir -p corpus-payload-work
-          ./build/fuzz/tests/fuzz/fuzz_handshake_payload -max_total_time=30 -max_len=1024 \
-            corpus-payload-work tests/fuzz/corpus_payload
-      - name: Fuzz discovery announcement decoder (30 s)
-        run: |
-          mkdir -p corpus-announce-work
-          ./build/fuzz/tests/fuzz/fuzz_announcement -max_total_time=30 -max_len=1024 \
-            corpus-announce-work tests/fuzz/corpus_announce
-      - name: Upload crash artifacts
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: fuzz-crashes
-          path: crash-*
