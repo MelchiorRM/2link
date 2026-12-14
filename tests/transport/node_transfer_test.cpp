@@ -5,9 +5,8 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <fstream>
-#include <iterator>
 
+#include "test_files.hpp"
 #include "test_node.hpp"
 #include "twolink/transfer/names.hpp"
 
@@ -21,30 +20,7 @@ using twolink::transport::TransferSettings;
 
 using Kind = TransferEvent::Kind;
 
-std::vector<char> pattern(std::size_t size) {
-  std::vector<char> data(size);
-  for (std::size_t i = 0; i < size; ++i) data[i] = static_cast<char>((i * 131 + i / 7) & 0xFF);
-  return data;
-}
-
-fs::path write_file(const fs::path& path, std::size_t size) {
-  fs::create_directories(path.parent_path());
-  const auto data = pattern(size);
-  std::ofstream(path, std::ios::binary).write(data.data(), static_cast<std::streamsize>(data.size()));
-  return path;
-}
-
-std::vector<char> read_file(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
-}
-
-const TransferEvent* find(const TestNode& n, Kind kind) {
-  for (const auto& e : n.transfers) {
-    if (e.kind == kind) return &e;
-  }
-  return nullptr;
-}
+const TransferEvent* find(const TestNode& n, Kind kind) { return find_event(n, kind); }
 
 std::size_t bulk_links(const TestNode& n) {
   return static_cast<std::size_t>(std::count_if(n.established.begin(), n.established.end(),
