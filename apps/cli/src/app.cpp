@@ -808,12 +808,13 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
       case K::kReject: {
         const auto id = pick(c.id, true, c.kind == K::kAccept ? "/accept" : "/reject");
         if (!id) return;
+        // Start the clock first: an empty file completes inside accept_transfer().
+        if (c.kind == K::kAccept) started[*id] = std::chrono::steady_clock::now();
         const bool ok = c.kind == K::kAccept ? s.node().accept_transfer(peer, *id)
                                              : s.node().reject_transfer(peer, *id);
         if (!ok) {
+          if (c.kind == K::kAccept) started.erase(*id);
           out << "(no incoming offer #" << *id << ")" << std::endl;
-        } else if (c.kind == K::kAccept) {
-          started[*id] = std::chrono::steady_clock::now();
         }
         return;
       }
