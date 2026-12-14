@@ -58,28 +58,35 @@ TEST_F(NodeTest, SendFileEndToEnd) {  // §3.3.1
   EXPECT_EQ(find(b, Kind::kFailed), nullptr);
 }
 
-TEST_F(NodeTest, BulkGoesToThePeersTcpPort) {  // §4.3 TCP_PORT, §6.4
+TEST_F(NodeTest, PrimaryResponderAsksForTheBulkConnection) {  // v0.2.1 §6.4 BULK_REQUEST
   TestNode a(io_, "alpha");
   TestNode b(io_, "beta");
-  a.listen();
+  a.listen();  // b does not listen: a could not dial it
   pair(a, b);
   receive_into(b);
   const fs::path src = write_file(a.dir / "out" / "small.txt", 100);
 
-  // b dialed a and does not listen: a only knows b's ephemeral source port.
-  EXPECT_EQ(a.node->send_file(b.id(), src), SendResult::kNoAddress);
-
-  // Once b listens, its next handshake carries TCP_PORT and a can reach it.
-  b.node->disconnect(a.id());
-  ASSERT_TRUE(run_until([&] { return !a.node->connected(b.id()) && !b.node->connected(a.id()); }));
-  b.listen();
-  ASSERT_TRUE(b.node->reconnect(a.id(), a.endpoint()));
-  ASSERT_TRUE(run_until([&] { return a.node->connected(b.id()) && b.node->connected(a.id()); }));
+  // a responded to the primary connection, so b (its initiator) opens the bulk one.
   ASSERT_EQ(a.node->send_file(b.id(), src), SendResult::kStarted);
   ASSERT_TRUE(run_until([&] { return find(b, Kind::kOffered) != nullptr; }));
+  EXPECT_EQ(bulk_links(a), 1u);
   ASSERT_TRUE(b.node->accept_transfer(a.id(), find(b, Kind::kOffered)->stream_id));
   ASSERT_TRUE(run_until([&] { return find(b, Kind::kCompleted) && find(a, Kind::kCompleted); }));
   EXPECT_EQ(read_file(twolink::transfer::path_from_utf8(find(b, Kind::kCompleted)->final_path)), pattern(100));
+}
+
+TEST_F(NodeTest, BulkFromThePrimaryResponderIsRefused) {  // v0.2.1 §6.4
+  TestNode a(io_, "alpha");
+  TestNode b(io_, "beta");
+  a.listen();
+  b.listen();
+  pair(a, b);  // b initiated the primary
+  const std::size_t before = b.closed_with(ErrorCode::kProtocolError);
+  ASSERT_TRUE(a.node->reconnect(b.id(), b.endpoint(), ConnectionRole::kBulk));
+  ASSERT_TRUE(run_until([&] { return b.closed_with(ErrorCode::kProtocolError) > before; }));
+  EXPECT_FALSE(a.node->bulk_link(b.id()));
+  EXPECT_FALSE(b.node->bulk_link(a.id()));
+  EXPECT_TRUE(a.node->connected(b.id()));  // the primary is unaffected
 }
 
 TEST_F(NodeTest, RejectedOfferFailsOnTheSender) {  // §3.3.2

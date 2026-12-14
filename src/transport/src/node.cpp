@@ -239,6 +239,15 @@ void Node::on_event(Link& link, Event event) {
     case Event::Kind::kFrame: {
       if (!entry.peer) return;
       const DeviceId peer = *entry.peer;
+      if (event.type == framing::FrameType::kBulkRequest) {
+        // The Connection checked it came from the primary's responder.
+        if (!settings_.enabled) {
+          link.close(ErrorCode::kProtocolError);  // we did not announce FILE_TRANSFER
+          return;
+        }
+        open_bulk(peer);
+        return;
+      }
       const auto pit = peers_.find(peer);
       if (pit == peers_.end() || !pit->second.engine || pit->second.engine_link != link.id()) return;
       const ErrorCode code =
@@ -281,18 +290,21 @@ void Node::on_established(Entry& entry, const Event& event) {
   if (role == ConnectionRole::kPrimary) {
     pl.file_transfer = event.peer.features &&
                        (*event.peer.features & handshake::kFeatureFileTransfer) != 0;
-    // Where to open a bulk connection (§6.4): the peer's TCP_PORT, else the
-    // port we connected to.
-    std::error_code ec;
-    const auto addr = asio::ip::make_address(entry.link->remote_address(), ec);
-    std::optional<std::uint16_t> port = event.peer.tcp_port;
-    if (!port && entry.link->connection()->noise_role() == crypto::Role::kInitiator) {
-      port = entry.link->remote_port();
-    }
+    // §6.4 (v0.2.1): the primary's initiator opens the bulk connection, to the
+    // address and port it dialed; the responder asks with BULK_REQUEST.
+    pl.primary_initiator = entry.link->connection()->noise_role() == crypto::Role::kInitiator;
     pl.bulk_endpoint.reset();
-    if (!ec && port) pl.bulk_endpoint = asio::ip::tcp::endpoint(addr, *port);
+    if (pl.primary_initiator) {
+      std::error_code ec;
+      const auto addr = asio::ip::make_address(entry.link->remote_address(), ec);
+      if (!ec) pl.bulk_endpoint = asio::ip::tcp::endpoint(addr, entry.link->remote_port());
+    }
   } else {
     if (pl.bulk_attempt == id) pl.bulk_attempt = 0;
+    if (pl.bulk_request_timer) {
+      pl.bulk_request_timer->cancel();
+      pl.bulk_request_timer.reset();
+    }
     start_engine(peer, *entry.link);
   }
   if (observer_.on_established) observer_.on_established(PeerInfo{id, peer, name, role, paired});
@@ -310,6 +322,11 @@ bool Node::register_link(LinkId id, const DeviceId& peer, ConnectionRole role) {
     const Link* primary = pl.primary ? find(pl.primary) : nullptr;
     if (!primary || primary->state() != connection::State::kEstablished) {
       self->close(ErrorCode::kProtocolError);  // bulk needs an established primary (§6.4)
+      return false;
+    }
+    // §6.4 (v0.2.1): only the primary's initiator opens the bulk connection.
+    if (self->connection()->noise_role() != primary->connection()->noise_role()) {
+      self->close(ErrorCode::kProtocolError);
       return false;
     }
   }
@@ -361,6 +378,10 @@ void Node::on_closed(LinkId id, const Event& event) {
       if (pl.primary == id) {
         pl.primary = 0;
         bulk_to_close = pl.bulk;  // closing the primary closes the bulk (§6.4)
+        if (pl.bulk_request_timer) {
+          pl.bulk_request_timer->cancel();
+          pl.bulk_request_timer.reset();
+        }
       }
       if (pl.bulk == id) pl.bulk = 0;
       const bool attempt_failed = pl.bulk_attempt == id;
@@ -435,7 +456,7 @@ SendResult Node::send_file(const DeviceId& peer, const std::filesystem::path& pa
   if (!connected(peer)) return SendResult::kNotConnected;
   PeerLinks& pl = peers_[peer];
   if (!pl.file_transfer) return SendResult::kPeerTooOld;
-  if (!pl.engine && pl.bulk == 0 && !pl.bulk_endpoint) return SendResult::kNoAddress;
+  if (pl.primary_initiator && !pl.engine && pl.bulk == 0 && !pl.bulk_endpoint) return SendResult::kNoAddress;
   const auto name = transfer::wire_file_name(path);
   if (!name) return SendResult::kBadName;
   transfer::FileError err{};
@@ -525,9 +546,36 @@ void Node::ensure_bulk(const DeviceId& peer) {
   const auto pit = peers_.find(peer);
   if (pit == peers_.end()) return;
   PeerLinks& pl = pit->second;
+  if (pl.engine || pl.bulk != 0 || pl.bulk_attempt != 0 || pl.bulk_request_timer) return;  // on its way
+  if (pl.primary_initiator) {
+    open_bulk(peer);
+    return;
+  }
+  // §6.4 (v0.2.1): we responded to the primary, so the peer opens it.
+  Link* primary = find(pl.primary);
+  if (primary == nullptr || primary->send_bulk_request() != ErrorCode::kNoError) {
+    fail_waiting(peer, true);
+    return;
+  }
+  auto timer = std::make_shared<asio::steady_timer>(io_, kBulkRequestTimeout);
+  pl.bulk_request_timer = timer;
+  timer->async_wait([this, peer, timer, alive = std::weak_ptr<bool>(alive_)](const std::error_code& ec) {
+    const auto token = alive.lock();
+    if (ec || !token || !*token) return;
+    const auto it = peers_.find(peer);
+    if (it == peers_.end() || it->second.bulk_request_timer != timer) return;
+    it->second.bulk_request_timer.reset();
+    if (!it->second.engine) fail_waiting(peer, false, transfer::TransferReason::kTimeout);
+  });
+}
+
+void Node::open_bulk(const DeviceId& peer) {
+  const auto pit = peers_.find(peer);
+  if (pit == peers_.end()) return;
+  PeerLinks& pl = pit->second;
   if (pl.engine || pl.bulk != 0 || pl.bulk_attempt != 0) return;  // ready or on its way
   std::optional<LinkId> id;
-  if (pl.bulk_endpoint) id = reconnect(peer, *pl.bulk_endpoint, ConnectionRole::kBulk);
+  if (pl.primary_initiator && pl.bulk_endpoint) id = reconnect(peer, *pl.bulk_endpoint, ConnectionRole::kBulk);
   if (!id) {
     fail_waiting(peer, true);
     return;
@@ -565,13 +613,11 @@ void Node::submit_waiting(const DeviceId& peer) {
   }
 }
 
-void Node::fail_waiting(const DeviceId& peer, bool connection_lost) {
+void Node::fail_waiting(const DeviceId& peer, bool connection_lost, transfer::TransferReason reason) {
   const auto pit = peers_.find(peer);
   if (pit == peers_.end()) return;
   auto waiting = std::exchange(pit->second.waiting, {});
-  for (const auto& w : waiting) {
-    report(peer, failure(w.offer.name, w.offer.size, transfer::TransferReason::kCancelled, connection_lost));
-  }
+  for (const auto& w : waiting) report(peer, failure(w.offer.name, w.offer.size, reason, connection_lost));
 }
 
 void Node::report(const DeviceId& peer, const transfer::TransferEvent& event) {

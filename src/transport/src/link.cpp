@@ -266,6 +266,14 @@ ErrorCode Link::send_message(std::string_view text) {
   return e;
 }
 
+ErrorCode Link::send_bulk_request() {
+  if (closed_ || !conn_) return ErrorCode::kInternalError;
+  connection::Bytes out;
+  const ErrorCode e = conn_->send_bulk_request(Clock::now(), out);
+  after(std::move(out));
+  return e;
+}
+
 ErrorCode Link::send_transfer(framing::FrameType type, std::uint32_t stream_id,
                               std::span<const std::uint8_t> payload) {
   if (closed_ || !conn_) return ErrorCode::kInternalError;
