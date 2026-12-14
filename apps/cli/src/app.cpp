@@ -690,6 +690,16 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
           << std::endl;
     }
   };
+  // When data started moving: the sender's ACCEPT, or our /accept.
+  std::map<std::uint32_t, std::chrono::steady_clock::time_point> started;
+  auto took = [&](std::uint32_t id, std::uint64_t size) {
+    const auto it = started.find(id);
+    if (it == started.end()) return std::string{};
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - it->second).count();
+    started.erase(it);
+    return ": " + format_size(size) + " in " + format_duration(secs) + ", " + format_rate(size, secs);
+  };
+
   s.on_transfer = [&](const DeviceId& from, const transfer::TransferEvent& e) {
     if (from != peer) return;
     const std::string file = "#" + std::to_string(e.stream_id) + " \"" + printable(e.name) + "\"";
@@ -699,15 +709,20 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         out << "[" << name << "] offers " << file << " (" << format_size(e.size) << "). /accept "
             << e.stream_id << " or /reject " << e.stream_id << std::endl;
         return;
-      case K::kAccepted: out << "(" << file << " accepted, sending)" << std::endl; return;
+      case K::kAccepted:
+        started[e.stream_id] = std::chrono::steady_clock::now();
+        out << "(" << file << " accepted, sending)" << std::endl;
+        return;
       case K::kCompleted:
         if (e.direction == transfer::Direction::kReceive) {
-          out << "(received " << file << ", saved as " << printable(e.final_path) << ")" << std::endl;
+          out << "(received " << file << took(e.stream_id, e.size) << "; saved as " << printable(e.final_path)
+              << ")" << std::endl;
         } else {
-          out << "(sent " << file << ")" << std::endl;
+          out << "(sent " << file << took(e.stream_id, e.size) << ")" << std::endl;
         }
         return;
       case K::kFailed:
+        started.erase(e.stream_id);
         if (e.stream_id == 0) {  // failed before it was offered
           out << "(\"" << printable(e.name) << "\" not sent: " << failure_text(e) << ")" << std::endl;
         } else {
@@ -795,7 +810,11 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         if (!id) return;
         const bool ok = c.kind == K::kAccept ? s.node().accept_transfer(peer, *id)
                                              : s.node().reject_transfer(peer, *id);
-        if (!ok) out << "(no incoming offer #" << *id << ")" << std::endl;
+        if (!ok) {
+          out << "(no incoming offer #" << *id << ")" << std::endl;
+        } else if (c.kind == K::kAccept) {
+          started[*id] = std::chrono::steady_clock::now();
+        }
         return;
       }
       case K::kCancel: {

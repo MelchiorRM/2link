@@ -89,4 +89,20 @@ std::string format_percent(std::uint64_t done, std::uint64_t total) {
   return "100%";
 }
 
+std::string format_duration(double seconds) {
+  char buf[32];
+  if (seconds < 60.0) {
+    std::snprintf(buf, sizeof buf, "%.1f s", seconds);
+  } else {
+    const auto total = static_cast<unsigned long long>(seconds);
+    std::snprintf(buf, sizeof buf, "%llu min %02llu s", total / 60, total % 60);
+  }
+  return buf;
+}
+
+std::string format_rate(std::uint64_t bytes, double seconds) {
+  if (seconds <= 0.0) return "-";
+  return format_size(static_cast<std::uint64_t>(static_cast<double>(bytes) / seconds)) + "/s";
+}
+
 }  // namespace twolink::cli
