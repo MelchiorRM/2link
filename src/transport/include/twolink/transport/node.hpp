@@ -96,6 +96,10 @@ struct TransferSettings {
   bool enabled = true;
   std::filesystem::path download_dir;  // empty: every offer is rejected (IO_ERROR)
   std::uint64_t max_file_size = transfer::kMaxFileSize;
+  // Tests only: sees (and may alter) every outgoing transfer frame after the
+  // engine made it, i.e. after the sender's own checks, to play a sender that
+  // corrupts data. Empty in the application.
+  std::function<void(transfer::OutFrame&)> outgoing_frame_hook{};
 };
 
 enum class SendResult : std::uint8_t {

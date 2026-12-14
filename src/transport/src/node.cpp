@@ -639,6 +639,7 @@ void Node::after_engine(const DeviceId& peer) {
   while (link->queued_bytes() < kBulkHighWater) {
     auto frame = pl.engine->next_frame(now);
     if (!frame) break;
+    if (settings_.outgoing_frame_hook) settings_.outgoing_frame_hook(*frame);
     if (link->send_transfer(frame->type, frame->stream_id, frame->payload) != ErrorCode::kNoError) break;
     if (link->closed()) return;
   }
