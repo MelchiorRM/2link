@@ -1,4 +1,4 @@
-# 2Link Threat Model v0.2
+# 2Link Threat Model v0.3
 
 Scope: V1, two PCs on the same LAN over direct TCP, as defined in
 [protocol-spec.md](protocol-spec.md). Section references like "spec §4.5" point
@@ -123,11 +123,13 @@ Status is `spec` (designed, not implemented) for all of v0.1.
 | F3 | Corrupted or substituted chunks | T2, T5 | AEAD stops on-path changes (T2). Against a buggy or hostile sender (T5): Merkle root over BLAKE3 leaf hashes in the encrypted offer; hash list checked against the root before any chunk is requested; every chunk checked against its leaf before it is written; limited re-requests, then `HASH_MISMATCH` (spec §3.3.3, §3.3.4) | Unit test: bad chunk rejected and re-requested; bad hash list cancels |
 | F4 | Disk exhaustion via huge declared size | T5, T6 | Size limit (`MAX_FILE_SIZE`, 64 GiB by default) and free-space check before the user is asked; the receiver never writes past `FILE_SIZE`, because chunk lengths follow from it; explicit acceptance (F7) | Unit test |
 | F5 | Unbounded transfers or chunk requests | T5, T6 | Per-peer quotas on pending offers, concurrent transfers and in-flight chunks (spec §6.6). The sender treats an out-of-range index, a duplicate or 9th outstanding request and excess retries as fatal; the receiver treats unrequested or out-of-order data as fatal and buffers at most one chunk per transfer (spec §3.3.4) | Unit tests |
-| F6 | Tampered partial file or resume state on disk | T7 | Re-verify chunk hashes on resume; restrictive file permissions | Reliability test |
+| F6 | Tampered partial file or resume state on disk | T7 | Every chunk of the partial file is hashed again on resume and compared with the hash list, which is checked against the root in the encrypted offer; no stored bitmap is trusted; symbolic links are not followed; owner-only permissions (spec §3.3.7) | Integration test: modified chunks fetched again |
 | F7 | File pushed without the receiver's consent | T5 | Explicit per-file acceptance; no auto-accept in V1; transfer frames before acceptance are fatal (spec §3.3) | Unit, integration tests |
 | F8 | Received file opened or executed automatically (malware delivery) | T5 | Never open or execute received files; no execute permission; Mark of the Web on Windows (spec §3.3) | Unit test (permissions), code review |
-| F9 | A stalled transfer holds a transfer slot or partial file forever | T5 | `OFFER_TIMEOUT` and `TRANSFER_STALL_TIMEOUT` end it; the partial file is deleted (spec §3.3.5) | Unit test with a fake clock |
+| F9 | A stalled transfer holds a transfer slot or partial file forever | T5 | `OFFER_TIMEOUT` and `TRANSFER_STALL_TIMEOUT` end it and the partial file is deleted (spec §3.3.5); an interrupted transfer is deleted after `PARTIAL_LIFETIME` (spec §3.3.7) | Unit test with a fake clock |
 | F10 | Offering files to an old peer that silently drops them | — | Offers only to peers announcing `FILE_TRANSFER` (spec §4.3) | Unit test |
+| F13 | Resume used to push a file the user did not accept | T5 | The user is skipped only if the peer's `device_id`, `TRANSFER_ID`, name, size and root all match a record written when the user accepted; a mismatch is fatal, no record means the user is asked (spec §3.3.7) | Unit test |
+| F14 | Many interrupted transfers fill the disk | T5 | Every one was accepted by the user; at most `MAX_RESUMABLE` per peer are kept, for `PARTIAL_LIFETIME`; the user can cancel them while offline (spec §3.3.7) | Unit test with a fake clock |
 
 ### 6.5 Local storage
 

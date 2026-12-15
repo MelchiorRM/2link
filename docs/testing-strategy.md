@@ -1,4 +1,4 @@
-# 2Link Testing Strategy v0.2
+# 2Link Testing Strategy v0.3
 
 Defines how 2Link is verified: which tests exist, at which level, with which pass
 criteria. Tests are defined here **before** the features they cover.
@@ -127,7 +127,7 @@ design review, no automated test).
 | F3 | Change the source file after offering it | Integration | Sender cancels with `SOURCE_CHANGED`; receiver deletes its partial file | 2 | done (unit 2.5; over TCP 2.8) |
 | F4 | Offer a file larger than free space or the size limit | Unit | Offer refused before any write | 2 | done (2.4 free space, 2.5 size limit and rejection before asking) |
 | F5 | Out-of-range chunk index; duplicate and 9th outstanding request; 3rd retry; 9th pending offer; 5th accepted transfer; unrequested, out-of-order and oversized `CHUNK_DATA`; reused stream ID and `TRANSFER_ID` | Unit | Each fatal case closes with `PROTOCOL_ERROR`; 9th offer rejected with `TRANSFER_LIMIT`; 5th accepted transfer waits for a slot | 2 | done (2.5) |
-| F6 | Modify a partial file on disk, then resume | Integration | Modified chunks detected and re-fetched | 3 | planned |
+| F6 | Modify, shorten, delete, or replace by a symbolic link a partial file on disk, then resume | Integration | Modified and missing chunks re-fetched; link not followed; final file matches the source | 3 | planned |
 | F7 | Send `CHUNK_DATA` / `TRANSFER_COMPLETE` for an offer the user has not accepted; user rejects an offer | Unit, integration | Fatal before acceptance; nothing written to disk; rejected offer leaves no file | 2 | unit done (2.5); end-to-end in 2.8 |
 | F8 | Receive a file named `run.sh` / `setup.exe` with executable content | Unit | No execute bit on Linux; Mark of the Web stream on Windows; nothing launched | 2 | done (2.4) |
 | F8 | — | Review | No code path opens or executes received files | 2 | review |
@@ -135,6 +135,11 @@ design review, no automated test).
 | F10 | Peer without `FILE_TRANSFER` | Unit | No offer sent and no bulk connection opened; user told the peer's 2link is too old | 2 | done |
 | F11 | Transfer codec round trips and malformed payloads (every frame type, wrong lengths, bad `FILE_NAME`, `CHUNK_SIZE` other than 256 KiB) | Unit, fuzz | Round trips exact; every malformed payload rejected; fuzzing finds no crash | 2 | done (2.3) |
 | F12 | End to end: 0-byte, 1-byte, 256 KiB, 256 KiB + 1, 10 MiB random files, both directions at once, chat during a transfer | Integration | Files byte-identical; chat delivered; no leftover temp files | 2 | done (2.8; found the crossed bulk connection race fixed in spec v0.2.1) |
+| F13 | Repeated offer with another name, size or root; from another peer; with no or an expired record | Unit | Mismatch fatal; other peer, no record and expired record: the user is asked | 3 | planned |
+| F14 | 17th resumable transfer; record older than 24 h | Unit (fake clock) | 17th works but is not kept; expired record and partial file deleted | 3 | planned |
+| F15 | `TRANSFER_RESUME` round trips; wrong bitmap length, unused bits set, gap or overlap, after a `CHUNK_REQUEST`, on a first offer, without the feature bit | Unit, fuzz | Round trips exact; every invalid frame fatal; fuzzing finds no crash | 3 | planned |
+| F16 | Connection lost after the receiver's rename, before the sender reads `TRANSFER_COMPLETE` | Integration | Sender reports success after reconnecting; no second file, user not asked | 3 | planned |
+| F17 | Resume with a v0.2 peer (no `TRANSFER_RESUME` bit) | Unit | Transfer fails as in v0.2; partial file deleted; no repeated offer | 3 | planned |
 
 ### 4.5 Local storage
 
@@ -171,8 +176,8 @@ design review, no automated test).
 |----|----------|-------|----------------|-------|
 | R1 | Kill the receiver at 10 %, 50 %, 99 % of a 1 GiB transfer; restart; resume | Integration, system | File completes; final hash matches; bytes re-sent ≤ one chunk per in-flight request | 3 |
 | R2 | Drop the TCP connection (reset, cable pull, Wi-Fi off) mid-transfer | System | IK reconnect and resume without user action; same criteria as R1 | 3 |
-| R3 | Sender restarts mid-transfer | Integration | Resume from the persisted bitmap; no verified chunk re-sent | 3 |
-| R4 | Crash during chunk write (kill -9 between write and bitmap update) | Integration | On resume the chunk is re-verified, never trusted blindly | 3 |
+| R3 | Sender restarts mid-transfer; same with the source file changed meanwhile | Integration | Resumes with no verified chunk re-sent; changed file not offered, user told | 3 |
+| R4 | Crash during chunk write (kill -9 with a chunk half written) | Integration | On resume the half-written chunk fails its hash and is requested again | 3 |
 | R5 | Idle peer disappears | Integration (fake clock) | Detected within `IDLE_TIMEOUT` (45 s); state `CLOSED` | 1 |
 | R6 | Both peers connect at once | Integration | Exactly one primary connection survives (spec §6.4) | 1 |
 | R7 | Rekey under load: force `REKEY` every 1 000 frames during a transfer | Integration | No decrypt failures; transfer completes | 1 |
