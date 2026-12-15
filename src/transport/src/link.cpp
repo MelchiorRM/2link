@@ -143,17 +143,22 @@ void Link::process_pending() {
     }
     const std::size_t n = std::min(kSlice, pending_end_ - pending_begin_);
     connection::Bytes out;
+    bool handled = false;  // most slices only add bytes to an unfinished frame
     const framing::FrameError err = parser_.feed(
         std::span(read_buf_).subspan(pending_begin_, n), [&](const framing::FrameView& frame) {
           if (frame.header.type == framing::FrameType::kMsg) ++window_messages_;
           conn_->on_frame(frame.header, frame.payload, now, out);
+          handled = true;
         });
     pending_begin_ += n;
     if (err != framing::FrameError::kOk) {
       // Malformed input is fatal (§1); with keys the Connection sends CLOSE.
       conn_->close(framing::to_error_code(err), now, out);
+      handled = true;
     }
-    after(std::move(out));
+    // Without a frame the Connection has not changed: no output, no events, same
+    // deadline. Re-arming the timer for every slice would dominate a bulk transfer.
+    if (handled) after(std::move(out));
   }
   if (!closed_) start_read();
 }
