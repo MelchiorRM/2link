@@ -1,6 +1,6 @@
-# 2Link Protocol Specification v0.2.1
+# 2Link Protocol Specification v0.3
 
-Status: **draft** (2026-12-06). Applies to protocol version `1` (V1: LAN, direct
+Status: **draft** (2026-12-16). Applies to protocol version `1` (V1: LAN, direct
 TCP). v0.1 was frozen on 2026-11-27; the Noise library proof-of-concept confirmed
 sections 4 and 5 (`docs/noise-poc-results.md`).
 
@@ -11,6 +11,13 @@ written (section 3.3), the `FILE_TRANSFER` feature bit and `TCP_PORT` tag (secti
 and limits (sections 6.5, 6.6) and transfer reason codes (section 7.3). Frames,
 handshake, session and discovery are unchanged, so v0.2 and v0.1 peers still pair
 and chat; a v0.2 peer does not offer files to a v0.1 peer.
+
+v0.3 (Phase 3) lets a transfer continue after its connection is lost or a program
+restarts (section 3.3.7): the sender offers the file again with the same
+`TRANSFER_ID`, and the receiver answers with a `TRANSFER_RESUME` frame listing the
+chunks it already has. It adds the `TRANSFER_RESUME` feature bit (section 4.3) and
+changes when a partial file is deleted (section 3.3.6). Peers without the bit work as
+in v0.2.
 
 v0.2.1 (2026-12-14) changes who opens the bulk connection (section 6.4): always the
 initiator of the primary connection, asked by the other device with a new
@@ -174,7 +181,7 @@ until the persistent message format replaces it.
 | `0x25` | `CHUNK_ACK` | yes | receiver | `index: u32` |
 | `0x26` | `TRANSFER_CANCEL` | yes | either | `reason: u16` (section 7.3) |
 | `0x27` | `TRANSFER_COMPLETE` | yes | receiver | empty |
-| `0x28` | `TRANSFER_RESUME` | yes | — | Phase 3; invalid in v0.2 |
+| `0x28` | `TRANSFER_RESUME` | yes | receiver | `first_index: u32, bitmap: [ceil(n / 8)] u8` (v0.3), section 3.3.7 |
 | `0x29` | `HASH_LIST` | yes | sender | `first_index: u32, hashes: [32 * n] u8` (v0.2) |
 
 The **sender** is the side that sent the `TRANSFER_OFFER`; the other side is the
@@ -185,14 +192,15 @@ length, or a fixed-size payload with trailing bytes is fatal (`PROTOCOL_ERROR`).
 **File acceptance.**
 
 - A transfer starts only after the receiving user explicitly accepts its
-  `TRANSFER_OFFER`. V1 has no automatic acceptance.
+  `TRANSFER_OFFER`. V1 has no automatic acceptance. Resuming a transfer the user
+  has already accepted (section 3.3.7) does not ask again.
 - Any transfer frame other than `TRANSFER_OFFER` or `TRANSFER_CANCEL` for a transfer
   the receiver has not accepted is fatal (`PROTOCOL_ERROR`).
 - Received files MUST NOT be opened or executed automatically. They are written
   without execute permission, and on Windows SHOULD carry the "downloaded from
   another computer" zone marker (Mark of the Web).
 
-Value `0x00` and all unlisted values are invalid in v0.2.
+Value `0x00` and all unlisted values are invalid in v0.3.
 
 #### 3.3.1 Overview
 
@@ -225,9 +233,9 @@ on a connection (gaps are allowed) and are never reused. On receiving a frame:
 - Another frame on a stream that existed but has ended is discarded (section 3.3.5).
 - Another frame on a stream that never existed is fatal.
 
-Either side MAY send `TRANSFER_CANCEL` at any point; it ends the transfer. Phase 2
-transfers do not survive the loss of the bulk connection: every transfer on it fails
-and the receiver deletes its partial file. Resuming is Phase 3 (`TRANSFER_RESUME`).
+Either side MAY send `TRANSFER_CANCEL` at any point; it ends the transfer. When the
+bulk connection is lost, its transfers are interrupted: section 3.3.7 says which can
+be resumed on a later connection. The others fail.
 
 #### 3.3.2 Offer
 
@@ -236,7 +244,7 @@ section 4.3:
 
 | Tag | Name | Value | Rule |
 |-----|------|-------|------|
-| `0x01` | `TRANSFER_ID` | 16 bytes, random (CSPRNG) | Required. Identifies the transfer across connections (Phase 3). |
+| `0x01` | `TRANSFER_ID` | 16 bytes, random (CSPRNG) | Required. Identifies the transfer across connections (section 3.3.7). |
 | `0x02` | `FILE_NAME` | UTF-8, 1..255 bytes | Required. Rules below. |
 | `0x03` | `FILE_SIZE` | u64 | Required. Exact size in bytes; `0` is allowed. |
 | `0x04` | `CHUNK_SIZE` | u32 | Required. MUST be `CHUNK_SIZE` (262 144). |
@@ -254,7 +262,9 @@ except possibly the last.
 
 The receiver decides in this order:
 
-1. A `TRANSFER_ID` already used by another transfer from this peer: fatal.
+1. A `TRANSFER_ID` already used by another open transfer from this peer: fatal. One
+   that matches a stored record from this peer: section 3.3.7 applies instead of the
+   steps below.
 2. Over a per-peer quota (section 6.6): `TRANSFER_REJECT` with `TRANSFER_LIMIT`.
 3. `FILE_SIZE` above the receiver's maximum: `TRANSFER_REJECT` with `FILE_TOO_LARGE`.
    Receivers MUST have a maximum; the default is `MAX_FILE_SIZE` (64 GiB).
@@ -334,7 +344,8 @@ the queue of at most 8 requests.
 - When every chunk is acknowledged, the receiver finishes the file (section 3.3.6)
   and sends `TRANSFER_COMPLETE`. If finishing fails, it cancels with `IO_ERROR`
   instead.
-- `TRANSFER_COMPLETE` before every chunk has been acknowledged is fatal.
+- `TRANSFER_COMPLETE` before every chunk has been acknowledged is fatal, except as
+  the answer to a repeated offer (section 3.3.7).
 - `TRANSFER_CANCEL` and `TRANSFER_REJECT` carry a reason from section 7.3. A reason
   not listed there is shown as `CANCELLED`, not treated as an error.
 - A transfer ends when `TRANSFER_REJECT`, `TRANSFER_CANCEL` or `TRANSFER_COMPLETE` is
@@ -356,7 +367,9 @@ and are MUST unless marked otherwise:
   first written to a temporary file there, created exclusively (never opening an
   existing file), readable only by the user, and named so that it cannot clash with
   a final name (for example `.2link-<TRANSFER_ID hex>.part`).
-- On cancellation, rejection or a lost connection, the temporary file is deleted.
+- On cancellation or rejection the temporary file is deleted. When the transfer is
+  interrupted (section 3.3.7) it is kept for at most `PARTIAL_LIFETIME`, or deleted
+  at once if the transfer cannot be resumed.
 - When the last chunk is acknowledged, the receiver SHOULD flush the file to disk,
   then renames it to its final name without replacing any existing file.
 - The final name comes from `FILE_NAME`: characters the local file system does not
@@ -372,6 +385,96 @@ and are MUST unless marked otherwise:
   umask). On Windows the receiver SHOULD attach a `Zone.Identifier` stream with
   `ZoneId=3`.
 - The receiver never opens, previews or executes the file.
+
+#### 3.3.7 Resuming a transfer
+
+A transfer is **interrupted** when it is accepted but not ended, and its bulk
+connection closes for any reason, or either program exits or crashes. It is
+**resumable** if both peers announced the `TRANSFER_RESUME` feature bit (section 4.3).
+An explicit cancel, an error or a timeout of section 3.3.5 ends a transfer for good.
+A program that exits therefore closes the connection without sending
+`TRANSFER_CANCEL` for resumable transfers.
+
+**What each side stores.** Both keep a record per resumable transfer, for the peer's
+`device_id`, readable only by the user and outside the download directory:
+
+| Side | Record |
+|------|--------|
+| Receiver | `TRANSFER_ID`, `FILE_NAME`, `FILE_SIZE`, `ROOT_HASH`, download directory, state (accepted or completed), time of the last activity |
+| Sender | `TRANSFER_ID`, `FILE_NAME`, `FILE_SIZE`, `ROOT_HASH`, path of the source file, time of the last activity |
+
+The receiver writes its record when the user accepts, the sender when it receives
+`TRANSFER_ACCEPT`. Which chunks are present is deliberately not stored: the receiver
+finds out by hashing the partial file, so a crash between writing a chunk and
+recording it, or a change made to the file meanwhile, cannot mislead it.
+
+A record, with its partial file, is deleted when the transfer ends, when the user
+cancels it or removes the peer, and `PARTIAL_LIFETIME` (24 h) after its last activity.
+A receiver keeps the record of a *completed* transfer, without any file, for the same
+time. At most `MAX_RESUMABLE` (16) accepted transfers per peer have a record on the
+receiver; further ones work but cannot be resumed.
+
+**Flow.** Once a primary connection to the peer is established again, the sender
+resumes without asking its user. It opens or requests a bulk connection (section 6.4)
+and repeats the offer:
+
+```
+sender                                   receiver
+  | TRANSFER_OFFER (same TRANSFER_ID) ---->|  record found: user is not asked
+  |<---------------------- TRANSFER_ACCEPT |
+  | HASH_LIST ... ------------------------>|  checks root, hashes the partial file
+  |<------------------ TRANSFER_RESUME 0   |  chunks 0..4095 it already has
+  |<------------------ TRANSFER_RESUME ... |  until every chunk is covered
+  |<--------------------- CHUNK_REQUEST i  |  only missing chunks, then as usual
+```
+
+Sender:
+
+- The offer uses a new stream ID, and the same `TRANSFER_ID`, `FILE_NAME`,
+  `FILE_SIZE` and `ROOT_HASH`. A sender that no longer has the leaf hashes (it
+  restarted) hashes the source file again first. If the root differs, the file
+  changed: it deletes the record, tells the user and does not offer it.
+- It does not time out a repeated offer itself (section 3.3.5): the answer may wait
+  for a free slot (section 6.6), and a receiver that asks its user rejects the offer
+  after `OFFER_TIMEOUT`.
+
+Receiver, when `TRANSFER_ID` matches a record for this `device_id`:
+
+- If `FILE_NAME`, `FILE_SIZE` or `ROOT_HASH` differs from the record: fatal. The
+  user's consent covers exactly the file that was offered.
+- Record *completed*: it answers `TRANSFER_COMPLETE` at once. The sender missed the
+  first one. This is the only answer other than `TRANSFER_ACCEPT` and
+  `TRANSFER_REJECT` a sender may get to an offer, and only to a repeated one.
+- Record *accepted*: it applies step 4 of section 3.3.2 to the bytes still to be
+  written, then sends `TRANSFER_ACCEPT` as soon as a slot is free.
+
+An offer whose `TRANSFER_ID` matches no record (it expired or was deleted) is an
+ordinary new offer, and the user is asked.
+
+**Checking the partial file.** The receiver opens the temporary file without
+following symbolic links and checks that it is a regular file; if it is missing or
+cannot be used, it starts a new one. After the root of the hash list is verified, it
+hashes every chunk present in the file and compares it with its leaf. Only matching
+chunks count as present; all others are requested again.
+
+**`TRANSFER_RESUME`** reports the result:
+
+- `n = min(RESUME_SPAN, chunk_count - first_index)`, with `RESUME_SPAN` = 4 096
+  chunks (1 GiB). The bitmap has exactly `ceil(n / 8)` bytes. Bit `i % 8` (least
+  significant first) of byte `i / 8` is `1` if chunk `first_index + i` is present.
+  Unused bits of the last byte MUST be `0`.
+- `first_index` MUST equal the number of chunks covered so far, and be below
+  `chunk_count`.
+- Frames are sent as checking proceeds. Each counts as progress for
+  `TRANSFER_STALL_TIMEOUT`, so checking a large file does not time out.
+- It is optional: a receiver with no usable partial data goes straight to
+  `CHUNK_REQUEST`. After the first `TRANSFER_RESUME`, every chunk MUST be covered
+  before the first `CHUNK_REQUEST`.
+- The sender treats a chunk marked present as acknowledged. If all are present, the
+  receiver continues with section 3.3.5.
+- The sender MUST treat as fatal: a frame that breaks these rules, one on a transfer
+  that is not a repeated offer, one before it has sent the whole hash list, one after
+  a `CHUNK_REQUEST`, and one from a peer without the feature bit.
 
 ## 4. Identity, handshake and pairing
 
@@ -430,14 +533,14 @@ tag: u8 | len: u16 | value: [len] u8     (repeated)
 | `0x03` | `FEATURES` | u32 bitmask | Optional; absent means `0` |
 | `0x04` | `TCP_PORT` | u16, not `0` | Optional (v0.2): the port on which the device accepts connections. Informational since v0.2.1 (the bulk connection reuses the primary's address) |
 
-`FEATURES` bits (v0.2). Unknown bits MUST be ignored.
+`FEATURES` bits. Unknown bits MUST be ignored.
 
 | Bit | Name | Meaning |
 |-----|------|---------|
 | `0x00000001` | `FILE_TRANSFER` | The device implements file transfer (section 3.3). |
+| `0x00000002` | `TRANSFER_RESUME` | The device resumes interrupted transfers (section 3.3.7, v0.3). Only valid together with `FILE_TRANSFER`; ignored without it. |
 
-A peer that sends `FILE_TRANSFER` on its primary connection MUST also send it on
-its bulk connection.
+A peer MUST send the same `FEATURES` on its primary and its bulk connection.
 
 **Criticality.** The high bit of the tag (`0x80`) marks a **critical** field:
 
@@ -729,7 +832,8 @@ V1 uses up to two TCP connections per paired peer:
 | `CLOSE_LINGER` | 1 s | Maximum drain time in `CLOSING` |
 | `OFFER_TIMEOUT` | 300 s | Unanswered offer rejected (`TRANSFER_TIMEOUT`), section 3.3.2 |
 | `TRANSFER_STALL_TIMEOUT` | 60 s | Accepted transfer with no progress cancelled (`TRANSFER_TIMEOUT`), section 3.3.5 |
-| `BULK_REQUEST_TIMEOUT` | 15 s | Files waiting for a requested bulk connection fail (section 6.4) |
+| `BULK_REQUEST_TIMEOUT` | 15 s | Files waiting for a requested bulk connection fail; resumable transfers stay interrupted (section 6.4) |
+| `PARTIAL_LIFETIME` | 24 h | Interrupted transfer forgotten and its partial file deleted (section 3.3.7). Measured by wall clock, also while the program is not running |
 
 ### 6.6 Per-peer resource limits
 
@@ -744,6 +848,7 @@ v0.1 defaults, finalized in the Phase 7 spec.
 | Concurrent accepted transfers | 4 | Accepted offers wait for a free slot (section 3.3.2) |
 | In-flight chunks per transfer (requested, not yet received) | `MAX_INFLIGHT_CHUNKS` = 8 (2 MiB) | Receiver does not request more; a 9th request is fatal at the sender |
 | Unrequested `CHUNK_DATA` | 0 | Fatal (`PROTOCOL_ERROR`) |
+| Resumable transfers with a record on the receiver | `MAX_RESUMABLE` = 16 | Transfer works but cannot be resumed |
 | File size | `MAX_FILE_SIZE` = 64 GiB (receiver setting) | Offer rejected (`FILE_TOO_LARGE`) |
 | Message size | 60 KiB (61 440 bytes) of text, so a message fits one frame with room for metadata | Fatal (`PROTOCOL_ERROR`) |
 | Incoming message rate | 50 per second | Back-pressure: the receiver stops reading the socket |
@@ -794,7 +899,7 @@ connection. Their `reason` is one of:
 
 | Code | Name | Sent by | Meaning |
 |------|------|---------|---------|
-| `0x0100` | `CANCELLED` | either | The user cancelled, or the program is exiting |
+| `0x0100` | `CANCELLED` | either | The user cancelled, or the program is exiting and the transfer is not resumable |
 | `0x0101` | `TRANSFER_DECLINED` | receiver | The user rejected the offer |
 | `0x0102` | `TRANSFER_LIMIT` | receiver | Too many pending or active transfers from this peer |
 | `0x0103` | `FILE_TOO_LARGE` | receiver | Above the receiver's maximum file size |
@@ -868,6 +973,8 @@ mDNS may replace UDP broadcast in a later version.
 | `MAX_CHUNK_DATA` | 65 511 bytes of chunk data per `CHUNK_DATA` frame |
 | `MAX_INFLIGHT_CHUNKS` | 8 per transfer |
 | `CHUNK_RETRY_LIMIT` | 2 repeat requests per chunk |
+| `RESUME_SPAN` | 4 096 chunks per `TRANSFER_RESUME` frame |
+| `MAX_RESUMABLE` | 16 transfers per peer |
 | `MAX_FILE_SIZE` | 64 GiB (68 719 476 736 bytes), receiver default |
 | Hash | BLAKE3, 32-byte output (section 3.3.3) |
 | Timers | Section 6.5 |
@@ -875,8 +982,7 @@ mDNS may replace UDP broadcast in a later version.
 
 ## 10. Open questions
 
-- Payload formats for messaging (Phase 7) and transfer resume (Phase 3,
-  `TRANSFER_RESUME`, keeping partial files).
+- Payload formats for messaging (Phase 7).
 - Flow control and priority between transfer streams on the bulk connection (Phase 4).
 - Replay window, explicit per-frame nonces and connection migration for the UDP
   transport (V2).
@@ -946,3 +1052,21 @@ mDNS may replace UDP broadcast in a later version.
   and deletes partial files; Phase 3 adds `TRANSFER_RESUME` and keeps them.
 - **Transfer reason codes from `0x0100` (2026-12-06),** separate from connection
   error codes, so an unknown transfer reason never closes a connection.
+
+## 13. Decided in v0.3
+
+- **The sender repeats the offer (2026-12-16).** A resumed transfer is the normal flow
+  with a known `TRANSFER_ID`, so the new connection needs no separate negotiation and
+  the authenticated offer still carries the root. The receiver cannot ask for a
+  resume; it waits until the sender is back.
+- **No stored bitmap (2026-12-16).** The partial file is hashed again on resume in any
+  case, because it may have been changed (threat model F6). A stored bitmap would be
+  a second source of truth that can disagree with the file after a crash. The cost is
+  reading the partial file once.
+- **The hash list is sent again (2026-12-16).** It is 32 bytes per 256 KiB (0.012 % of
+  the file) and is checked against the root, so the receiver does not have to store
+  it or trust a stored copy.
+- **Completed transfers are remembered (2026-12-16).** If the connection drops between
+  the receiver's rename and the sender reading `TRANSFER_COMPLETE`, the sender repeats
+  the offer. Without the record, the user would be asked about a file they already
+  have.
