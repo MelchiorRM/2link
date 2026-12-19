@@ -1034,10 +1034,14 @@ TEST_F(Resume, F13_RepeatedOfferMustMatchTheRecord) {
 
 TEST_F(Resume, F13_NoRecordAsksTheUser) {
   const auto data = pattern(kChunkSize);
-  offer_file(*a_, data, make_offer(data), true);  // repeated, but b forgot it (expired)
+  const Offer o = make_offer(data);
+  offer_file(*a_, data, o, true);  // repeated, but b forgot it (expired)
   ASSERT_EQ(pump(), ErrorCode::kNoError);
   auto bev = b_->take_events();
-  EXPECT_TRUE(event(bev, Kind::kOffered));
+  ASSERT_TRUE(event(bev, Kind::kOffered));
+  // The node writes its record from this event: it must carry ID and root.
+  EXPECT_EQ(event(bev, Kind::kOffered)->id, o.id);
+  EXPECT_EQ(event(bev, Kind::kOffered)->root, o.root);
   EXPECT_FALSE(event(bev, Kind::kResumed));
 }
 
