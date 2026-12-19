@@ -42,9 +42,10 @@ std::string_view to_string(SendResult result) noexcept {
 }
 
 handshake::HandshakePayload Node::local_payload() const {
-  handshake::HandshakePayload p{device_name_, ConnectionRole::kPrimary,
-                                settings_.enabled ? handshake::kFeatureFileTransfer : 0u,
-                                std::nullopt};
+  std::uint32_t features = 0;
+  if (settings_.enabled) features |= handshake::kFeatureFileTransfer;
+  if (resume_on()) features |= handshake::kFeatureTransferResume;  // v0.3 §3.3.7
+  handshake::HandshakePayload p{device_name_, ConnectionRole::kPrimary, features, std::nullopt};
   if (const auto listening = port(); listening != 0) p.tcp_port = listening;
   return p;
 }
@@ -119,7 +120,14 @@ void Node::stop() {
   acceptor_.close(ec);
   join_workers();
   auto links = std::exchange(links_, {});
-  peers_.clear();  // engines discard unfinished incoming files
+  // §3.3.7: exiting interrupts transfers (no TRANSFER_CANCEL), so they can
+  // resume; without resume their partial files are deleted.
+  for (auto& [peer, pl] : peers_) {
+    if (!pl.engine) continue;
+    pl.engine->abort_all();
+    for (const auto& e : pl.engine->take_events()) keep_records(peer, e);
+  }
+  peers_.clear();
   for (auto& [id, entry] : links) {
     if (entry.attempt && entry.attempt->has_value()) gate_.fail(**entry.attempt, Clock::now());
     entry.link->detach();
@@ -277,7 +285,13 @@ void Node::on_established(Entry& entry, const Event& event) {
     for (const identity::PeerRecord* r : trust_.find_by_name(event.peer.device_name)) {
       if (r->device_id != peer) replaced.push_back(r->device_id);
     }
-    for (const DeviceId& old : replaced) static_cast<void>(trust_.remove(old));
+    for (const DeviceId& old : replaced) {
+      static_cast<void>(trust_.remove(old));
+      std::vector<transfer::TransferRecord> removed;
+      if (settings_.store && settings_.store->remove_peer(old, &removed) == transfer::StoreStatus::kOk) {
+        drop_partials(removed);
+      }
+    }
     if (entry.attempt && entry.attempt->has_value()) gate_.succeed(**entry.attempt);
   }
 
@@ -290,6 +304,8 @@ void Node::on_established(Entry& entry, const Event& event) {
   if (role == ConnectionRole::kPrimary) {
     pl.file_transfer = event.peer.features &&
                        (*event.peer.features & handshake::kFeatureFileTransfer) != 0;
+    pl.resume = resume_on() && pl.file_transfer &&
+                (*event.peer.features & handshake::kFeatureTransferResume) != 0;
     // §6.4 (v0.2.1): the primary's initiator opens the bulk connection, to the
     // address and port it dialed; the responder asks with BULK_REQUEST.
     pl.primary_initiator = entry.link->connection()->noise_role() == crypto::Role::kInitiator;
@@ -308,6 +324,13 @@ void Node::on_established(Entry& entry, const Event& event) {
     start_engine(peer, *entry.link);
   }
   if (observer_.on_established) observer_.on_established(PeerInfo{id, peer, name, role, paired});
+  if (role == ConnectionRole::kPrimary) {
+    const auto pit = peers_.find(peer);
+    if (pit != peers_.end() && pit->second.resume) {
+      expire_records();
+      resume_outgoing(peer);  // §3.3.7: the sender repeats its interrupted offers
+    }
+  }
 }
 
 DeviceId Node::initiator_of(const Link& link, const DeviceId& peer) const {
@@ -369,7 +392,7 @@ void Node::on_closed(LinkId id, const Event& event) {
     if (pit != peers_.end()) {
       PeerLinks& pl = pit->second;
       if (pl.engine_link == id && pl.engine) {
-        pl.engine->abort_all();  // Phase 2: transfers end with the connection
+        pl.engine->abort_all();  // resumable transfers are kept (§3.3.7)
         lost = pl.engine->take_events();
         pl.engine.reset();
         pl.engine_link = 0;
@@ -394,6 +417,8 @@ void Node::on_closed(LinkId id, const Event& event) {
   }
   if (entry.peer) {
     for (const auto& e : lost) report(*entry.peer, e);
+    // Only the bulk connection went: offer the interrupted files again.
+    if (!lost.empty()) resume_outgoing(*entry.peer);
   }
   forget_later(id);
   if (observer_.on_closed) observer_.on_closed(info);
@@ -417,20 +442,25 @@ namespace {
 constexpr std::size_t kBulkHighWater = 1024 * 1024;  // bytes queued before we stop pulling
 
 transfer::TransferEvent failure(std::string name, std::uint64_t size, transfer::TransferReason reason,
-                                bool connection_lost) {
+                                bool connection_lost, const transfer::TransferId* id = nullptr,
+                                bool resumable = false) {
   transfer::TransferEvent e;
   e.kind = transfer::TransferEvent::Kind::kFailed;
   e.direction = transfer::Direction::kSend;
+  if (id != nullptr) e.id = *id;
   e.name = std::move(name);
   e.size = size;
   e.reason = reason;
   e.connection_lost = connection_lost;
+  e.resumable = resumable;
   return e;
 }
 
+std::int64_t now_seconds() { return transfer::unix_seconds(std::chrono::system_clock::now()); }
+
 }  // namespace
 
-transfer::EngineConfig Node::engine_config(bool bulk_initiator) {
+transfer::EngineConfig Node::engine_config(const DeviceId& peer, bool bulk_initiator) {
   transfer::EngineConfig c;
   c.bulk_initiator = bulk_initiator;
   c.max_file_size = settings_.max_file_size;
@@ -446,6 +476,38 @@ transfer::EngineConfig Node::engine_config(bool bulk_initiator) {
     }
     transfer::FileError err{};
     auto file = transfer::IncomingFile::create(settings_.download_dir, offer.id, err);
+    if (!file) return nullptr;
+    return transfer::make_sink(std::move(*file));
+  };
+  const auto pit = peers_.find(peer);
+  c.resume = pit != peers_.end() && pit->second.resume;
+  if (!c.resume) return c;
+  c.find_record = [this, peer](const transfer::TransferId& id) -> std::optional<transfer::ResumeRecord> {
+    const transfer::TransferRecord* r =
+        settings_.store ? settings_.store->find(peer, transfer::Direction::kReceive, id) : nullptr;
+    if (r == nullptr) return std::nullopt;
+    transfer::ResumeRecord out;
+    out.offer = transfer::Offer{r->id, r->name, r->size, r->root};
+    out.completed = r->state == transfer::RecordState::kCompleted;
+    std::error_code ec;
+    const auto partial = transfer::path_from_utf8(r->path) / transfer::temp_file_name(id);
+    const auto bytes = std::filesystem::file_size(partial, ec);
+    out.partial_bytes = ec ? 0 : static_cast<std::uint64_t>(bytes);
+    return out;
+  };
+  c.reopen_sink = [this, peer](const transfer::Offer& offer) -> std::unique_ptr<transfer::ChunkSink> {
+    const transfer::TransferRecord* r =
+        settings_.store ? settings_.store->find(peer, transfer::Direction::kReceive, offer.id) : nullptr;
+    const std::filesystem::path dir = r ? transfer::path_from_utf8(r->path) : settings_.download_dir;
+    if (dir.empty() || transfer::ensure_download_dir(dir) != transfer::FileError::kOk) return nullptr;
+    transfer::FileError err{};
+    auto file = transfer::IncomingFile::reopen(dir, offer.id, offer.size, err);
+    // A link or other unusable file in its place: remove the name (never what
+    // a link points to) and start the file again.
+    if (!file && err != transfer::FileError::kNotFound && !transfer::remove_partial(dir, offer.id)) {
+      return nullptr;
+    }
+    if (!file) file = transfer::IncomingFile::create(dir, offer.id, err);
     if (!file) return nullptr;
     return transfer::make_sink(std::move(*file));
   };
@@ -469,13 +531,20 @@ SendResult Node::send_file(const DeviceId& peer, const std::filesystem::path& pa
     }
   }
 
+  start_hashing(peer, path, *name, std::move(*file), std::nullopt);
+  return SendResult::kStarted;
+}
+
+void Node::start_hashing(const DeviceId& peer, std::filesystem::path path, std::string name,
+                         transfer::SourceFile file, std::optional<transfer::TransferRecord> repeat) {
   // Hash on a worker thread so the connections keep running (a large file
   // takes seconds to minutes). The result comes back on the io thread.
   const std::uint64_t worker = next_worker_++;
-  ++pl.hashing;
+  ++peers_[peer].hashing;
   auto stopping = stopping_;
   workers_.emplace(worker, std::thread([this, peer, worker, stopping, alive = std::weak_ptr<bool>(alive_),
-                                        name = *name, file = std::move(*file)]() mutable {
+                                        name = std::move(name), path = std::move(path),
+                                        repeat = std::move(repeat), file = std::move(file)]() mutable {
     const std::uint64_t size = file.size();
     std::optional<PreparedOffer> prepared;
     std::vector<transfer::Hash> leaves;
@@ -490,30 +559,37 @@ SendResult Node::send_file(const DeviceId& peer, const std::filesystem::path& pa
     }
     if (ok) {
       PreparedOffer p;
-      // TRANSFER_ID: 16 bytes from the CSPRNG.
-      const std::uint64_t r1 = connection::random_conn_id();
-      const std::uint64_t r2 = connection::random_conn_id();
-      for (int k = 0; k < 8; ++k) {
-        p.offer.id[static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(r1 >> (8 * k));
-        p.offer.id[static_cast<std::size_t>(k + 8)] = static_cast<std::uint8_t>(r2 >> (8 * k));
+      if (repeat) {
+        p.offer.id = repeat->id;  // §3.3.7: the same TRANSFER_ID
+        p.repeat = true;
+      } else {
+        // TRANSFER_ID: 16 bytes from the CSPRNG.
+        const std::uint64_t r1 = connection::random_conn_id();
+        const std::uint64_t r2 = connection::random_conn_id();
+        for (int k = 0; k < 8; ++k) {
+          p.offer.id[static_cast<std::size_t>(k)] = static_cast<std::uint8_t>(r1 >> (8 * k));
+          p.offer.id[static_cast<std::size_t>(k + 8)] = static_cast<std::uint8_t>(r2 >> (8 * k));
+        }
       }
       p.offer.name = name;
       p.offer.size = size;
       p.offer.root = transfer::merkle_root(leaves);
       p.leaves = std::move(leaves);
       p.source = transfer::make_source(std::move(file));
+      p.path = path;
       prepared = std::move(p);
     }
-    asio::post(io_, [this, alive, peer, worker, name, size, prepared = std::move(prepared)]() mutable {
+    asio::post(io_, [this, alive, peer, worker, name, size, prepared = std::move(prepared),
+                     repeat = std::move(repeat)]() mutable {
       const auto token = alive.lock();
-      if (token && *token) on_prepared(peer, name, size, std::move(prepared), worker);
+      if (token && *token) on_prepared(peer, name, size, std::move(prepared), worker, std::move(repeat));
     });
   }));
-  return SendResult::kStarted;
 }
 
 void Node::on_prepared(const DeviceId& peer, std::string name, std::uint64_t size,
-                       std::optional<PreparedOffer> prepared, std::uint64_t worker) {
+                       std::optional<PreparedOffer> prepared, std::uint64_t worker,
+                       std::optional<transfer::TransferRecord> repeat) {
   if (const auto it = workers_.find(worker); it != workers_.end()) {
     it->second.join();  // it posted this as its last action
     workers_.erase(it);
@@ -522,11 +598,21 @@ void Node::on_prepared(const DeviceId& peer, std::string name, std::uint64_t siz
   if (pit == peers_.end()) return;
   PeerLinks& pl = pit->second;
   --pl.hashing;
+  auto reason = transfer::TransferReason::kIoError;
+  // §3.3.7: a file that changed while the transfer was interrupted is not offered.
+  if (repeat && prepared &&
+      (prepared->offer.root != repeat->root || prepared->offer.size != repeat->size)) {
+    prepared.reset();
+    reason = transfer::TransferReason::kSourceChanged;
+  }
+  const transfer::TransferId* id = repeat ? &repeat->id : nullptr;
   if (!prepared) {
-    report(peer, failure(std::move(name), size, transfer::TransferReason::kIoError, false));
+    report(peer, failure(std::move(name), size, reason, false, id));  // the record goes
   } else if (pl.primary == 0) {
-    report(peer, failure(std::move(name), size, transfer::TransferReason::kCancelled, true));
+    report(peer, failure(std::move(name), size, transfer::TransferReason::kCancelled, true,
+                         &prepared->offer.id, prepared->repeat));
   } else {
+    pl.outgoing[prepared->offer.id] = prepared->path;
     pl.waiting.push_back(std::move(*prepared));
     if (pl.engine) {
       submit_waiting(peer);
@@ -585,17 +671,20 @@ void Node::open_bulk(const DeviceId& peer) {
 
 void Node::start_engine(const DeviceId& peer, Link& link) {
   PeerLinks& pl = peers_[peer];
+  bool replaced = false;
   if (pl.engine) {  // a duplicate bulk replaced the old one
     pl.engine->abort_all();
     for (const auto& e : pl.engine->take_events()) report(peer, e);
+    replaced = true;
   }
   const bool initiator = link.connection()->noise_role() == crypto::Role::kInitiator;
-  peers_[peer].engine = std::make_unique<transfer::Engine>(engine_config(initiator));
+  peers_[peer].engine = std::make_unique<transfer::Engine>(engine_config(peer, initiator));
   peers_[peer].engine_link = link.id();
   if (!peers_[peer].engine_timer) peers_[peer].engine_timer = std::make_shared<asio::steady_timer>(io_);
   link.set_drain_handler([this, peer](Link&) { after_engine(peer); });
   submit_waiting(peer);
   after_engine(peer);
+  if (replaced) resume_outgoing(peer);
 }
 
 void Node::submit_waiting(const DeviceId& peer) {
@@ -605,10 +694,12 @@ void Node::submit_waiting(const DeviceId& peer) {
   for (auto& w : waiting) {
     const std::string name = w.offer.name;
     const std::uint64_t size = w.offer.size;
+    const transfer::TransferId id = w.offer.id;
     const auto pit2 = peers_.find(peer);
     if (pit2 == peers_.end() || !pit2->second.engine ||
-        !pit2->second.engine->offer(w.offer, std::move(w.leaves), std::move(w.source), Clock::now())) {
-      report(peer, failure(name, size, transfer::TransferReason::kIoError, false));
+        !pit2->second.engine->offer(w.offer, std::move(w.leaves), std::move(w.source), Clock::now(),
+                                    w.repeat)) {
+      report(peer, failure(name, size, transfer::TransferReason::kIoError, false, &id));
     }
   }
 }
@@ -617,10 +708,15 @@ void Node::fail_waiting(const DeviceId& peer, bool connection_lost, transfer::Tr
   const auto pit = peers_.find(peer);
   if (pit == peers_.end()) return;
   auto waiting = std::exchange(pit->second.waiting, {});
-  for (const auto& w : waiting) report(peer, failure(w.offer.name, w.offer.size, reason, connection_lost));
+  for (const auto& w : waiting) {
+    // §6.5: an interrupted transfer stays resumable when its offer could not
+    // be made (no bulk connection, or it was lost).
+    report(peer, failure(w.offer.name, w.offer.size, reason, connection_lost, &w.offer.id, w.repeat));
+  }
 }
 
 void Node::report(const DeviceId& peer, const transfer::TransferEvent& event) {
+  keep_records(peer, event);
   if (observer_.on_transfer) observer_.on_transfer(peer, event);
 }
 
@@ -679,9 +775,148 @@ void Node::after_engine(const DeviceId& peer) {
 bool Node::accept_transfer(const DeviceId& peer, std::uint32_t stream_id) {
   const auto pit = peers_.find(peer);
   if (pit == peers_.end() || !pit->second.engine) return false;
+  // §3.3.7: the receiver's record is written when the user accepts. Before the
+  // engine runs: an empty file completes inside accept().
+  std::optional<transfer::TransferId> recorded;
+  if (pit->second.resume && settings_.store && !settings_.download_dir.empty()) {
+    if (const auto o = pit->second.offers.find(stream_id); o != pit->second.offers.end()) {
+      const transfer::TransferEvent& e = o->second;
+      transfer::TransferRecord r;
+      r.peer = peer;
+      r.direction = transfer::Direction::kReceive;
+      r.id = e.id;
+      r.name = e.name;
+      r.size = e.size;
+      r.root = e.root;
+      r.path = transfer::path_to_utf8(settings_.download_dir);
+      r.last_activity = now_seconds();
+      // Over MAX_RESUMABLE (or a failed write): the transfer works but cannot resume.
+      if (settings_.store->put(std::move(r)) == transfer::StoreStatus::kOk) recorded = e.id;
+    }
+  }
   const bool ok = pit->second.engine->accept(stream_id, Clock::now());
+  if (!ok && recorded) {
+    static_cast<void>(settings_.store->remove(peer, transfer::Direction::kReceive, *recorded));
+  }
   after_engine(peer);
   return ok;
+}
+
+// --- resume (§3.3.7) ---------------------------------------------------------------
+
+void Node::keep_records(const DeviceId& peer, const transfer::TransferEvent& e) {
+  using Kind = transfer::TransferEvent::Kind;
+  using transfer::Direction;
+  const auto pit = peers_.find(peer);
+  if (pit != peers_.end()) {
+    PeerLinks& pl = pit->second;
+    if (e.direction == Direction::kReceive) {
+      if (e.kind == Kind::kOffered) {
+        pl.offers[e.stream_id] = e;
+      } else {
+        pl.offers.erase(e.stream_id);
+      }
+    } else if (e.kind == Kind::kCompleted || e.kind == Kind::kFailed) {
+      pl.outgoing.erase(e.id);
+    }
+  }
+  transfer::TransferStore* store = settings_.store;
+  if (store == nullptr || e.kind == Kind::kOffered) return;
+  const transfer::TransferRecord* found = store->find(peer, e.direction, e.id);
+  std::optional<transfer::TransferRecord> rec;
+  if (found != nullptr) rec = *found;
+  const auto touch = [&](transfer::RecordState state) {
+    if (!rec) return;
+    rec->state = state;
+    rec->last_activity = now_seconds();
+    static_cast<void>(store->put(*rec));
+  };
+
+  switch (e.kind) {
+    case Kind::kOffered: return;
+    case Kind::kResumed: touch(transfer::RecordState::kAccepted); return;
+    case Kind::kAccepted: {  // sender: the peer accepted, so the transfer can resume
+      if (pit == peers_.end() || !pit->second.resume) return;
+      const auto path = pit->second.outgoing.find(e.id);
+      if (path == pit->second.outgoing.end()) return;
+      transfer::TransferRecord r;
+      r.peer = peer;
+      r.direction = Direction::kSend;
+      r.id = e.id;
+      r.name = e.name;
+      r.size = e.size;
+      r.root = e.root;
+      r.path = transfer::path_to_utf8(path->second);
+      r.last_activity = now_seconds();
+      static_cast<void>(store->put(std::move(r)));  // kFull: works, cannot resume
+      return;
+    }
+    case Kind::kCompleted:
+      if (e.direction == Direction::kReceive) {
+        // Kept, so a repeated offer is answered without asking the user again.
+        touch(transfer::RecordState::kCompleted);
+      } else if (rec) {
+        static_cast<void>(store->remove(peer, e.direction, e.id));
+      }
+      return;
+    case Kind::kFailed:
+      if (e.resumable) {
+        if (rec) {
+          touch(transfer::RecordState::kAccepted);
+        } else if (e.direction == Direction::kReceive) {
+          // Interrupted but never recorded (over MAX_RESUMABLE): nothing will resume it.
+          static_cast<void>(transfer::remove_partial(settings_.download_dir, e.id));
+        }
+      } else if (rec) {
+        static_cast<void>(store->remove(peer, e.direction, e.id));
+      }
+      return;
+  }
+}
+
+void Node::resume_outgoing(const DeviceId& peer) {
+  transfer::TransferStore* store = settings_.store;
+  const auto pit = peers_.find(peer);
+  if (store == nullptr || pit == peers_.end() || !pit->second.resume || pit->second.primary == 0) {
+    return;
+  }
+  std::vector<transfer::TransferRecord> todo;
+  for (const transfer::TransferRecord& r : store->records()) {
+    if (r.peer == peer && r.direction == transfer::Direction::kSend &&
+        r.state == transfer::RecordState::kAccepted && !pit->second.outgoing.contains(r.id)) {
+      todo.push_back(r);
+    }
+  }
+  for (transfer::TransferRecord& r : todo) {
+    const auto path = transfer::path_from_utf8(r.path);
+    transfer::FileError err{};
+    auto file = transfer::SourceFile::open(path, err);
+    if (!file) {  // gone since the interruption: the record goes too
+      report(peer, failure(r.name, r.size, transfer::TransferReason::kIoError, false, &r.id));
+      continue;
+    }
+    const auto again = peers_.find(peer);
+    if (again == peers_.end()) return;
+    again->second.outgoing[r.id] = path;
+    std::string name = r.name;
+    start_hashing(peer, path, std::move(name), std::move(*file), std::move(r));
+  }
+}
+
+void Node::drop_partials(const std::vector<transfer::TransferRecord>& removed) {
+  for (const transfer::TransferRecord& r : removed) {
+    if (r.direction == transfer::Direction::kReceive && r.state == transfer::RecordState::kAccepted) {
+      static_cast<void>(transfer::remove_partial(transfer::path_from_utf8(r.path), r.id));
+    }
+  }
+}
+
+void Node::expire_records() {
+  if (settings_.store == nullptr) return;
+  std::vector<transfer::TransferRecord> removed;
+  if (settings_.store->expire(std::chrono::system_clock::now(), &removed) == transfer::StoreStatus::kOk) {
+    drop_partials(removed);
+  }
 }
 
 bool Node::reject_transfer(const DeviceId& peer, std::uint32_t stream_id) {

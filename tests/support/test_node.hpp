@@ -16,6 +16,7 @@
 
 #include "twolink/identity/keystore.hpp"
 #include "twolink/identity/trust_store.hpp"
+#include "twolink/transfer/store.hpp"
 #include "twolink/transport/node.hpp"
 
 namespace twolink::test {
@@ -49,6 +50,34 @@ struct TestNode {
   TestNode(asio::io_context& io, std::string device_name)
       : dir(temp_dir()), name(std::move(device_name)) {
     EXPECT_EQ(TrustStore::open(keystore, dir / "trust.bin", trust), TrustStoreStatus::kOk);
+    make_node(io);
+  }
+
+  // The program restarts: a new Node with the same key, trust store and (if
+  // used) transfer records, reopened from disk. Settings must be set again.
+  void restart(asio::io_context& io) {
+    node.reset();
+    if (store) {
+      store.reset();
+      EXPECT_EQ(twolink::transfer::TransferStore::open(keystore, dir / "transfers.bin", store),
+                twolink::transfer::StoreStatus::kOk);
+    }
+    make_node(io);
+  }
+
+  // Receives into dir/downloads and resumes transfers (spec v0.3 §3.3.7).
+  void enable_resume(std::function<void(twolink::transfer::OutFrame&)> hook = {}) {
+    if (!store) {
+      EXPECT_EQ(twolink::transfer::TransferStore::open(keystore, dir / "transfers.bin", store),
+                twolink::transfer::StoreStatus::kOk);
+    }
+    twolink::transport::TransferSettings s{true, dir / "downloads"};
+    s.outgoing_frame_hook = std::move(hook);
+    s.store = &*store;
+    node->set_transfer_settings(std::move(s));
+  }
+
+  void make_node(asio::io_context& io) {
     NodeObserver obs;
     obs.on_sas = [this](const SasPrompt& p) { sas.push_back(p); };
     obs.on_established = [this](const PeerInfo& p) { established.push_back(p); };
@@ -63,6 +92,7 @@ struct TestNode {
   }
   ~TestNode() {
     node.reset();
+    store.reset();
     std::error_code ec;
     fs::remove_all(dir, ec);
   }
@@ -86,6 +116,7 @@ struct TestNode {
   StaticKeyPair key = StaticKeyPair::generate();
   MemoryKeystore keystore;
   std::optional<TrustStore> trust;
+  std::optional<twolink::transfer::TransferStore> store;
   std::unique_ptr<Node> node;
 
   std::vector<SasPrompt> sas;
