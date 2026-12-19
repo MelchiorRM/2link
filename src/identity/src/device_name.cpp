@@ -4,7 +4,7 @@
 #include <utility>
 #include <vector>
 
-#include "private_file.hpp"
+#include "twolink/identity/private_file.hpp"
 #include "twolink/core/utf8.hpp"
 
 namespace twolink::identity {
