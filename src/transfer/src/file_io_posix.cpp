@@ -123,6 +123,12 @@ std::optional<IncomingFile> IncomingFile::reopen(const std::filesystem::path& di
 
 const std::filesystem::path& IncomingFile::temp_path() const noexcept { return impl_->temp; }
 
+void IncomingFile::release() noexcept {
+  if (!impl_) return;
+  if (impl_->fd >= 0) ::close(std::exchange(impl_->fd, -1));
+  impl_->owned = false;
+}
+
 FileError IncomingFile::read_at(std::uint64_t offset, std::span<std::uint8_t> out,
                                 std::size_t& got) {
   got = 0;
