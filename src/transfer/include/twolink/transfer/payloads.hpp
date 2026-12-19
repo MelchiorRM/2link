@@ -20,6 +20,9 @@ namespace twolink::transfer {
 using Bytes = std::vector<std::uint8_t>;
 using TransferId = std::array<std::uint8_t, 16>;
 
+// Which side of a transfer this device is: the sender made the offer (§3.3).
+enum class Direction : std::uint8_t { kSend, kReceive };
+
 inline constexpr std::size_t kMaxFileName = 255;           // bytes of UTF-8
 inline constexpr std::size_t kMaxChunkData = 65'511;       // MAX_CHUNK_DATA
 inline constexpr std::size_t kMaxHashesPerFrame = 2'047;   // HASH_LIST
