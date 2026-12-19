@@ -211,5 +211,46 @@ TEST(TransferPayloads, HashList) {
   EXPECT_FALSE(decode_hash_list(Bytes{0, 0, 0}));
 }
 
+TEST(TransferPayloads, F15_ResumeRoundTrip) {
+  const std::vector<bool> bits{true, false, true, true, false, false, false, false, true};
+  const Bytes p = encode_resume(4096, bits);
+  ASSERT_EQ(p, (Bytes{0x00, 0x00, 0x10, 0x00, 0x0D, 0x01}));
+  const auto r = decode_resume(p);
+  ASSERT_TRUE(r);
+  EXPECT_EQ(r->first_index, 4096u);
+  for (std::size_t i = 0; i < bits.size(); ++i) EXPECT_EQ(r->present(i), bits[i]) << i;
+  EXPECT_TRUE(resume_bitmap_fits(*r, 4096 + 9));
+}
+
+TEST(TransferPayloads, F15_ResumeLayout) {
+  EXPECT_FALSE(decode_resume(Bytes{}));
+  EXPECT_FALSE(decode_resume(Bytes{0, 0, 0}));
+  EXPECT_FALSE(decode_resume(Bytes{0, 0, 0, 0}));  // empty bitmap
+  Bytes full(4 + kResumeSpan / 8, 0xFF);
+  EXPECT_TRUE(decode_resume(full));
+  full.push_back(0);
+  EXPECT_FALSE(decode_resume(full));  // more than RESUME_SPAN chunks
+}
+
+TEST(TransferPayloads, F15_ResumeSpanAndFit) {
+  EXPECT_EQ(resume_span(10, 0), 10u);
+  EXPECT_EQ(resume_span(10'000, 0), kResumeSpan);
+  EXPECT_EQ(resume_span(10'000, 8192), 10'000u - 8192u);
+  EXPECT_EQ(resume_span(10, 10), 0u);
+  const auto fits = [](Bytes p, std::uint64_t count) {
+    const auto r = decode_resume(p);
+    return r && resume_bitmap_fits(*r, count);
+  };
+  EXPECT_TRUE(fits({0, 0, 0, 0, 0x07}, 3));
+  EXPECT_FALSE(fits({0, 0, 0, 0, 0x0F}, 3));        // unused bit set
+  EXPECT_FALSE(fits({0, 0, 0, 0, 0x01, 0x00}, 3));  // one byte too many
+  EXPECT_TRUE(fits({0, 0, 0, 0, 0xFF}, 8));
+  EXPECT_FALSE(fits({0, 0, 0, 3, 0x01}, 3));        // first_index past the end
+  Bytes span(4 + kResumeSpan / 8, 0);
+  EXPECT_TRUE(fits(span, kResumeSpan + 1));         // first of two frames
+  EXPECT_TRUE(fits(span, kResumeSpan - 1));         // 4095 chunks also need 512 bytes
+  EXPECT_FALSE(fits(span, kResumeSpan - 8));        // 4088 chunks need 511
+}
+
 }  // namespace
 }  // namespace twolink::transfer
