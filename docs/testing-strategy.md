@@ -135,11 +135,11 @@ design review, no automated test).
 | F10 | Peer without `FILE_TRANSFER` | Unit | No offer sent and no bulk connection opened; user told the peer's 2link is too old | 2 | done |
 | F11 | Transfer codec round trips and malformed payloads (every frame type, wrong lengths, bad `FILE_NAME`, `CHUNK_SIZE` other than 256 KiB) | Unit, fuzz | Round trips exact; every malformed payload rejected; fuzzing finds no crash | 2 | done (2.3) |
 | F12 | End to end: 0-byte, 1-byte, 256 KiB, 256 KiB + 1, 10 MiB random files, both directions at once, chat during a transfer | Integration | Files byte-identical; chat delivered; no leftover temp files | 2 | done (2.8; found the crossed bulk connection race fixed in spec v0.2.1) |
-| F13 | Repeated offer with another name, size or root; from another peer; with no or an expired record | Unit | Mismatch fatal; other peer, no record and expired record: the user is asked | 3 | engine done (3.4); per-peer records in 3.5 |
-| F14 | 17th resumable transfer; record older than 24 h | Unit (fake clock) | 17th works but is not kept; expired record and partial file deleted | 3 | store done (3.3); deleting the partial file on expiry planned (3.5) |
+| F13 | Repeated offer with another name, size or root; from another peer; with no or an expired record | Unit | Mismatch fatal; other peer, no record and expired record: the user is asked | 3 | done (engine 3.4, node records 3.5) |
+| F14 | 17th resumable transfer; record older than 24 h | Unit (fake clock) | 17th works but is not kept; expired record and partial file deleted | 3 | done (store 3.3, node deletes expired partial files 3.5) |
 | F15 | `TRANSFER_RESUME` round trips; wrong bitmap length, unused bits set, gap or overlap, after a `CHUNK_REQUEST`, on a first offer, without the feature bit | Unit, fuzz | Round trips exact; every invalid frame fatal; fuzzing finds no crash | 3 | done (3.4; fuzzed in CI from 3.4) |
 | F16 | Connection lost after the receiver's rename, before the sender reads `TRANSFER_COMPLETE` | Integration | Sender reports success after reconnecting; no second file, user not asked | 3 | engine done (3.4); over TCP in 3.7 |
-| F17 | Resume with a v0.2 peer (no `TRANSFER_RESUME` bit) | Unit | Transfer fails as in v0.2; partial file deleted; no repeated offer | 3 | engine done (3.4); node in 3.5 |
+| F17 | Resume with a v0.2 peer (no `TRANSFER_RESUME` bit) | Unit | Transfer fails as in v0.2; partial file deleted; no repeated offer | 3 | done (engine 3.4, node 3.5) |
 
 ### 4.5 Local storage
 
