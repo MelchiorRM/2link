@@ -9,7 +9,7 @@
 #include <fstream>
 #include <system_error>
 
-#include "private_file.hpp"
+#include "twolink/identity/private_file.hpp"
 
 namespace twolink::identity::detail {
 

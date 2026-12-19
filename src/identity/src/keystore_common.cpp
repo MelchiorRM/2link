@@ -6,7 +6,7 @@
 
 #include <sodium.h>
 
-#include "private_file.hpp"
+#include "twolink/identity/private_file.hpp"
 #include "twolink/identity/keystore.hpp"
 
 namespace twolink::identity {

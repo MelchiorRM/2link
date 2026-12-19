@@ -1,7 +1,7 @@
 #pragma once
 
-// Private per-user files (threat model L1, L2), shared by the keystore and the
-// trust store.
+// Private per-user files (threat model L1, L2, F6), shared by the keystore, the
+// trust store and the transfer store.
 //
 // POSIX: files are 0600 inside a 0700 directory owned by the user. Reading
 // refuses symlinks, non-regular files, files owned by someone else and files

@@ -6,7 +6,7 @@
 
 #include <sodium.h>
 
-#include "private_file.hpp"
+#include "twolink/identity/private_file.hpp"
 #include "twolink/core/byte_io.hpp"
 #include "twolink/core/utf8.hpp"
 

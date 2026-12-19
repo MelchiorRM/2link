@@ -70,8 +70,6 @@ class ChunkSink {
 [[nodiscard]] std::unique_ptr<ChunkSource> make_source(SourceFile file);
 [[nodiscard]] std::unique_ptr<ChunkSink> make_sink(IncomingFile file);
 
-enum class Direction : std::uint8_t { kSend, kReceive };
-
 enum class TransferState : std::uint8_t {
   kOffered,    // sender: waiting for ACCEPT; receiver: waiting for the user
   kQueued,     // receiver: accepted by the user, waiting for a free slot
