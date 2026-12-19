@@ -1,5 +1,5 @@
 name: Fuzz
-# The fuzz runs cover the frame parser and the handshake and discovery
+# The fuzz runs cover the frame parser, the handshake, discovery and transfer
 # decoders (and what they link): run them when those or the build change.
 on:
   pull_request:
@@ -10,6 +10,7 @@ on:
       - 'src/core/**'
       - 'src/crypto/**'
       - 'src/identity/**'
+      - 'src/transfer/**'
       - 'tests/fuzz/**'
       - 'CMakeLists.txt'
       - 'CMakePresets.json'
@@ -34,7 +35,7 @@ jobs:
       - name: Configure
         run: cmake --preset fuzz
       - name: Build
-        run: cmake --build --preset fuzz -j --target fuzz_frame_parser fuzz_handshake_payload fuzz_announcement
+        run: cmake --build --preset fuzz -j --target fuzz_frame_parser fuzz_handshake_payload fuzz_announcement fuzz_transfer_payload
       - name: Fuzz frame parser (60 s)
         run: |
           mkdir -p corpus-work
@@ -50,6 +51,11 @@ jobs:
           mkdir -p corpus-announce-work
           ./build/fuzz/tests/fuzz/fuzz_announcement -max_total_time=30 -max_len=1024 \
             corpus-announce-work tests/fuzz/corpus_announce
+      - name: Fuzz transfer payload decoders (30 s)
+        run: |
+          mkdir -p corpus-transfer-work
+          ./build/fuzz/tests/fuzz/fuzz_transfer_payload -max_total_time=30 -max_len=8192 \
+            corpus-transfer-work tests/fuzz/corpus_transfer
       - name: Upload crash artifacts
         if: failure()
         uses: actions/upload-artifact@v4
