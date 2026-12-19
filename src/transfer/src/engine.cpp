@@ -366,8 +366,10 @@ ErrorCode Engine::on_offer(std::uint32_t stream_id, std::span<const std::uint8_t
   TransferEvent ev;
   ev.stream_id = stream_id;
   ev.direction = Direction::kReceive;
+  ev.id = offer->id;
   ev.name = offer->name;
   ev.size = offer->size;
+  ev.root = offer->root;
   if (refuse) {
     queue(FrameType::kTransferReject, stream_id, encode_reason(*refuse));
     ev.kind = TransferEvent::Kind::kFailed;

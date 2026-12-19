@@ -27,6 +27,7 @@
 #include "twolink/identity/keystore.hpp"
 #include "twolink/identity/trust_store.hpp"
 #include "twolink/transfer/names.hpp"
+#include "twolink/transfer/store.hpp"
 #include "twolink/transport/node.hpp"
 
 namespace twolink::cli {
@@ -65,6 +66,7 @@ struct Local {
   std::unique_ptr<identity::FileKeystore> keystore;
   std::optional<identity::Identity> id;
   std::optional<identity::TrustStore> trust;
+  std::optional<transfer::TransferStore> transfers;  // chat: interrupted transfers (§3.3.7)
   std::string name;
   bool created = false;
 };
@@ -651,7 +653,15 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
   if (!downloads) {
     err << "warning: no Downloads folder found; incoming files will be declined (use --download-dir)\n";
   }
-  s.node().set_transfer_settings(transport::TransferSettings{true, downloads.value_or(fs::path{})});
+  transport::TransferSettings transfer_settings{true, downloads.value_or(fs::path{})};
+  const auto store_status = transfer::TransferStore::open(*local->keystore, local->data_dir / "transfers.bin",
+                                                          local->transfers);
+  if (store_status == transfer::StoreStatus::kOk) {
+    transfer_settings.store = &*local->transfers;
+  } else {
+    err << "warning: interrupted transfers cannot be resumed (" << transfer::to_string(store_status) << ")\n";
+  }
+  s.node().set_transfer_settings(std::move(transfer_settings));
   const bool listening = s.listen();  // the peer may connect to us instead
   s.start_discovery(listening ? s.node().port() : opts.port);
   std::optional<asio::ip::tcp::endpoint> fixed;
@@ -730,7 +740,10 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         out << "(" << file << " accepted, sending)" << std::endl;
         return;
       case K::kCompleted:
-        if (e.direction == transfer::Direction::kReceive) {
+        if (e.direction == transfer::Direction::kReceive && e.final_path.empty()) {
+          started.erase(e.stream_id);  // offered again after we finished it (§3.3.7)
+          out << "(" << file << " was already received)" << std::endl;
+        } else if (e.direction == transfer::Direction::kReceive) {
           out << "(received " << file << took(e.stream_id, e.size) << "; saved as " << printable(e.final_path)
               << ")" << std::endl;
         } else {

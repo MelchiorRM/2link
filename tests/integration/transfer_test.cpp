@@ -48,11 +48,13 @@ class Transfer : public NodeTest {
 
   // Accepts every offer `to` has received so far that it has not answered.
   void accept_all(TestNode& to, const TestNode& from) {
+    // Collect first: accepting can add events to to.transfers (an empty file
+    // completes inside accept_transfer), which would invalidate the loop.
+    std::vector<std::uint32_t> offers;
     for (const auto& e : to.transfers) {
-      if (e.kind == Kind::kOffered && answered_[&to].insert(e.stream_id).second) {
-        ASSERT_TRUE(to.node->accept_transfer(from.id(), e.stream_id));
-      }
+      if (e.kind == Kind::kOffered && answered_[&to].insert(e.stream_id).second) offers.push_back(e.stream_id);
     }
+    for (const auto id : offers) ASSERT_TRUE(to.node->accept_transfer(from.id(), id));
   }
   // The received file `name`, by its completion event.
   static std::vector<char> received(const TestNode& n, const std::string& name) {

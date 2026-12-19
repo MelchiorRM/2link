@@ -19,6 +19,12 @@
 //   side asks for it with BULK_REQUEST (spec v0.2.1 §6.4).
 //   The engine's output is pulled whenever the bulk link's write queue runs
 //   low, so file data is read no faster than the network takes it.
+// - Resume (spec v0.3 §3.3.7), when TransferSettings::store is set and the
+//   peer also announces TRANSFER_RESUME: the node keeps a record per accepted
+//   transfer (receiver: when the user accepts; sender: on TRANSFER_ACCEPT),
+//   keeps partial files when a connection drops or the node stops, offers
+//   interrupted files again once the primary connection is back (hashing the
+//   source again first), and deletes records and partial files that expire.
 //
 // Threading: like Link, everything runs on the io_context's thread.
 
@@ -40,6 +46,7 @@
 #include "twolink/identity/device_id.hpp"
 #include "twolink/identity/trust_store.hpp"
 #include "twolink/transfer/engine.hpp"
+#include "twolink/transfer/store.hpp"
 #include "twolink/transport/link.hpp"
 
 namespace twolink::transport {
@@ -100,6 +107,9 @@ struct TransferSettings {
   // engine made it, i.e. after the sender's own checks, to play a sender that
   // corrupts data. Empty in the application.
   std::function<void(transfer::OutFrame&)> outgoing_frame_hook{};
+  // Records of interrupted transfers (§3.3.7); must outlive the Node. Null:
+  // TRANSFER_RESUME is not announced and transfers end with their connection.
+  transfer::TransferStore* store = nullptr;
 };
 
 enum class SendResult : std::uint8_t {
@@ -181,6 +191,8 @@ class Node {
     transfer::Offer offer;
     std::vector<transfer::Hash> leaves;
     std::unique_ptr<transfer::ChunkSource> source;
+    std::filesystem::path path;
+    bool repeat = false;  // an interrupted transfer offered again (§3.3.7)
   };
   struct PeerLinks {
     LinkId primary = 0;
@@ -199,6 +211,13 @@ class Node {
     std::shared_ptr<asio::steady_timer> engine_timer;
     std::size_t hashing = 0;
     std::vector<PreparedOffer> waiting;  // hashed, waiting for the engine
+    // Resume (§3.3.7): both sides announced TRANSFER_RESUME.
+    bool resume = false;
+    // Our files being hashed, waiting or offered, by TRANSFER_ID: the source,
+    // for the record when the peer accepts.
+    std::map<transfer::TransferId, std::filesystem::path> outgoing;
+    // Incoming offers waiting for the user, for the record when they accept.
+    std::map<std::uint32_t, transfer::TransferEvent> offers;
   };
 
   void start_accept();
@@ -217,8 +236,22 @@ class Node {
   void forget_later(LinkId id);
 
   // File transfer.
+  // Hashes `file` on a worker thread, then offers it (on_prepared). `repeat`:
+  // the record of an interrupted transfer, whose ID and root the offer keeps.
+  void start_hashing(const identity::DeviceId& peer, std::filesystem::path path, std::string name,
+                     transfer::SourceFile file, std::optional<transfer::TransferRecord> repeat);
   void on_prepared(const identity::DeviceId& peer, std::string name, std::uint64_t size,
-                   std::optional<PreparedOffer> prepared, std::uint64_t worker);
+                   std::optional<PreparedOffer> prepared, std::uint64_t worker,
+                   std::optional<transfer::TransferRecord> repeat);
+  // Resume (§3.3.7).
+  [[nodiscard]] bool resume_on() const noexcept { return settings_.enabled && settings_.store; }
+  // Offers our interrupted transfers to the peer again.
+  void resume_outgoing(const identity::DeviceId& peer);
+  // Keeps the records in step with a transfer event.
+  void keep_records(const identity::DeviceId& peer, const transfer::TransferEvent& event);
+  // Deletes expired records and their partial files.
+  void expire_records();
+  void drop_partials(const std::vector<transfer::TransferRecord>& removed);
   // Opens the bulk connection, or asks the peer to (BULK_REQUEST).
   void ensure_bulk(const identity::DeviceId& peer);
   // Dials the bulk connection (we initiated the primary).
@@ -230,7 +263,7 @@ class Node {
   // Delivers engine events, pulls frames into the bulk link, re-arms the timer.
   void after_engine(const identity::DeviceId& peer);
   void report(const identity::DeviceId& peer, const transfer::TransferEvent& event);
-  transfer::EngineConfig engine_config(bool bulk_initiator);
+  transfer::EngineConfig engine_config(const identity::DeviceId& peer, bool bulk_initiator);
   void join_workers();
 
   asio::io_context& io_;
