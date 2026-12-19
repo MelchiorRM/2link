@@ -2,6 +2,7 @@
 
 #include "twolink/transfer/file_io.hpp"
 
+#include <algorithm>
 #include <fstream>
 #include <random>
 #include <string>
@@ -258,20 +259,12 @@ std::vector<Hash> leaves_of(const std::vector<std::uint8_t>& data) {
 TEST_F(FileIoTest, ReopenKeepsTheDataAndChecksChunks) {
   const auto data = pattern(3 * kChunkSize + 100);  // 4 chunks, the last one short
   const auto leaves = leaves_of(data);
-  {
-    FileError err{};
-    auto f = IncomingFile::create(dir_, id_, err);
-    ASSERT_TRUE(f);
-    // Chunks 0 and 2 were received before the interruption.
-    ASSERT_EQ(f->write_at(0, {data.data(), kChunkSize}), FileError::kOk);
-    ASSERT_EQ(f->write_at(2ull * kChunkSize, {data.data() + 2 * kChunkSize, kChunkSize}),
-              FileError::kOk);
-    // The program stops: the transfer is interrupted, the file stays. (In the
-    // engine the record keeps it; here we stop the destructor deleting it.)
-    ASSERT_TRUE(fs::exists(f->temp_path()));
-    fs::copy_file(f->temp_path(), dir_ / "keep");
-  }
-  fs::rename(dir_ / "keep", dir_ / temp_file_name(id_));
+  // An interrupted transfer left chunks 0 and 2: chunk 1 is a hole of zeros,
+  // chunk 3 was never written.
+  std::vector<std::uint8_t> partial(3ull * kChunkSize, 0);
+  std::copy_n(data.begin(), kChunkSize, partial.begin());
+  std::copy_n(data.begin() + 2 * kChunkSize, kChunkSize, partial.begin() + 2 * kChunkSize);
+  write(dir_ / temp_file_name(id_), partial);
 
   FileError err{};
   auto f = IncomingFile::reopen(dir_, id_, data.size(), err);
