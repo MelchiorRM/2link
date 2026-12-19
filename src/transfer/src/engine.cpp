@@ -43,6 +43,14 @@ class FileSink final : public ChunkSink {
     return e;
   }
   void discard() noexcept override { file_.discard(); }
+  std::optional<std::vector<bool>> present(std::span<const Hash> leaves, std::uint64_t size,
+                                           std::uint32_t first, std::uint32_t count) override {
+    FileError e{};
+    auto bits = present_chunks(file_, leaves, size, first, count, e);
+    if (e != FileError::kOk) return std::nullopt;
+    return bits;
+  }
+  void keep() noexcept override { file_.release(); }
 
  private:
   IncomingFile file_;
@@ -72,6 +80,9 @@ struct Engine::Transfer {
   Clock::time_point started{};
   Clock::time_point last_activity{};
   std::vector<std::uint8_t> buf;  // the chunk being sent or received
+  // Resume (§3.3.7). Sender: a repeated offer. Receiver: resumed from a record.
+  bool repeat = false;
+  std::uint64_t resume_covered = 0;  // chunks covered by TRANSFER_RESUME so far
 
   // Sender.
   std::unique_ptr<ChunkSource> source;
@@ -79,6 +90,7 @@ struct Engine::Transfer {
   std::deque<std::uint32_t> requests;
   std::optional<std::uint32_t> current;
   std::uint32_t sent_off = 0;
+  bool requested = false;  // a CHUNK_REQUEST has arrived
 
   // Receiver.
   std::unique_ptr<ChunkSink> sink;
@@ -87,7 +99,30 @@ struct Engine::Transfer {
   std::uint64_t next_new = 0;
   std::uint32_t recv_off = 0;
   LeafHasher hasher;
+  bool checking = false;          // hashing the partial file, sending TRANSFER_RESUME
+  std::uint64_t check_next = 0;   // next chunk to check
+  std::vector<bool> resume_bits;  // checked chunks of the current TRANSFER_RESUME
 };
+
+TransferEvent Engine::event_for(const Transfer& t, TransferEvent::Kind kind) {
+  TransferEvent ev;
+  ev.kind = kind;
+  ev.stream_id = t.stream;
+  ev.direction = t.dir;
+  ev.id = t.offer.id;
+  ev.name = t.offer.name;
+  ev.size = t.offer.size;
+  ev.root = t.offer.root;
+  ev.resumed = t.repeat;
+  return ev;
+}
+
+bool Engine::resumable(const Transfer& t) const noexcept {
+  if (!config_.resume) return false;
+  // Accepted and not ended (§3.3.7). A receiver's queued transfer was
+  // accepted by the user; a sender's kOffered was not answered yet.
+  return t.state != TransferState::kOffered;
+}
 
 Engine::Engine(EngineConfig config)
     : config_(std::move(config)), next_own_stream_(config_.bulk_initiator ? 2u : 3u) {}
@@ -133,12 +168,7 @@ void Engine::end(std::uint32_t stream_id, std::optional<OutFrame> frame, Transfe
 
 void Engine::fail(Transfer& t, TransferReason reason, bool send_cancel, bool by_peer) {
   if (t.sink) t.sink->discard();
-  TransferEvent ev;
-  ev.kind = TransferEvent::Kind::kFailed;
-  ev.stream_id = t.stream;
-  ev.direction = t.dir;
-  ev.name = t.offer.name;
-  ev.size = t.offer.size;
+  TransferEvent ev = event_for(t, TransferEvent::Kind::kFailed);
   ev.reason = reason;
   ev.by_peer = by_peer;
   std::optional<OutFrame> frame;
@@ -150,7 +180,7 @@ void Engine::fail(Transfer& t, TransferReason reason, bool send_cancel, bool by_
 
 std::optional<std::uint32_t> Engine::offer(const Offer& offer, std::vector<Hash> leaves,
                                            std::unique_ptr<ChunkSource> source,
-                                           Clock::time_point now) {
+                                           Clock::time_point now, bool repeat) {
   now_ = now;
   const std::uint64_t count = chunk_count(offer.size);
   if (failed_ || !source || !is_valid_file_name(offer.name) || count > kMaxChunkCount ||
@@ -168,6 +198,7 @@ std::optional<std::uint32_t> Engine::offer(const Offer& offer, std::vector<Hash>
   t->retries.assign(static_cast<std::size_t>(count), 0);
   t->started = t->last_activity = now;
   t->source = std::move(source);
+  t->repeat = repeat && config_.resume;  // §3.3.7 needs both feature bits
   last_own_stream_ = next_own_stream_;
   next_own_stream_ += 2;
   queue(FrameType::kTransferOffer, t->stream, encode_offer(offer));
@@ -184,12 +215,7 @@ ErrorCode Engine::on_sender_frame(Transfer& t, FrameType type, std::span<const s
       if (t.state != TransferState::kOffered || !decode_empty(payload)) return fatal();
       t.state = t.count == 0 ? TransferState::kFinishing : TransferState::kHashes;
       t.last_activity = now;
-      TransferEvent ev;
-      ev.kind = TransferEvent::Kind::kAccepted;
-      ev.stream_id = t.stream;
-      ev.direction = t.dir;
-      ev.name = t.offer.name;
-      ev.size = t.offer.size;
+      TransferEvent ev = event_for(t, TransferEvent::Kind::kAccepted);
       events_.push_back(std::move(ev));
       return ErrorCode::kNoError;
     }
@@ -202,6 +228,9 @@ ErrorCode Engine::on_sender_frame(Transfer& t, FrameType type, std::span<const s
     case FrameType::kChunkRequest: {
       const auto index = decode_chunk_index(payload);
       if (!serving || !index || *index >= t.count) return fatal();
+      // §3.3.7: after a TRANSFER_RESUME, every chunk is covered before a request.
+      if (t.resume_covered != 0 && t.resume_covered != t.count) return fatal();
+      t.requested = true;
       std::uint8_t& state = t.chunks[*index];
       if (state == kQueued || state == kAcked) return fatal();
       if (t.requests.size() + (t.current ? 1 : 0) >= kMaxInflightChunks) return fatal();
@@ -224,14 +253,14 @@ ErrorCode Engine::on_sender_frame(Transfer& t, FrameType type, std::span<const s
       fail(t, *reason, false, true);
       return ErrorCode::kNoError;
     }
+    case FrameType::kTransferResume: return on_resume(t, payload);
     case FrameType::kTransferComplete: {
-      if (t.state != TransferState::kFinishing || !decode_empty(payload)) return fatal();
-      TransferEvent ev;
-      ev.kind = TransferEvent::Kind::kCompleted;
-      ev.stream_id = t.stream;
-      ev.direction = t.dir;
-      ev.name = t.offer.name;
-      ev.size = t.offer.size;
+      // §3.3.7: a repeated offer of a file the receiver already finished.
+      const bool already_done = t.repeat && t.state == TransferState::kOffered;
+      if ((t.state != TransferState::kFinishing && !already_done) || !decode_empty(payload)) {
+        return fatal();
+      }
+      TransferEvent ev = event_for(t, TransferEvent::Kind::kCompleted);
       end(t.stream, std::nullopt, std::move(ev));
       return ErrorCode::kNoError;
     }
@@ -239,8 +268,29 @@ ErrorCode Engine::on_sender_frame(Transfer& t, FrameType type, std::span<const s
   }
 }
 
+ErrorCode Engine::on_resume(Transfer& t, std::span<const std::uint8_t> payload) {
+  // §3.3.7: only for a repeated offer, after the whole hash list, before any
+  // CHUNK_REQUEST, in order, from a peer that announced TRANSFER_RESUME.
+  const auto r = decode_resume(payload);
+  if (!config_.resume || !t.repeat || t.state != TransferState::kChunks || t.requested || !r ||
+      r->first_index != t.resume_covered || !resume_bitmap_fits(*r, t.count)) {
+    return fatal();
+  }
+  const std::uint32_t n = resume_span(t.count, r->first_index);
+  for (std::uint32_t i = 0; i < n; ++i) {
+    if (!r->present(i)) continue;
+    const std::uint32_t index = r->first_index + i;
+    t.chunks[index] = kAcked;
+    t.bytes_done += chunk_length(t.offer.size, index);
+    ++t.done_chunks;
+  }
+  t.resume_covered += n;
+  if (t.done_chunks == t.count) t.state = TransferState::kFinishing;
+  return ErrorCode::kNoError;
+}
+
 std::optional<OutFrame> Engine::data_frame(Transfer& t, Clock::time_point now) {
-  if (t.dir != Direction::kSend) return std::nullopt;
+  if (t.dir == Direction::kReceive) return t.checking ? check_partial(t) : std::nullopt;
   if (t.state == TransferState::kHashes) {
     const auto n = static_cast<std::size_t>(
         std::min<std::uint64_t>(kMaxHashesPerFrame, t.count - t.hashes_sent));
@@ -299,6 +349,11 @@ ErrorCode Engine::on_offer(std::uint32_t stream_id, std::span<const std::uint8_t
     if (t->offer.id == offer->id) return fatal();  // §3.3.2 step 1
     if (t->state == TransferState::kOffered) ++pending;
   }
+  if (config_.resume && config_.find_record) {
+    if (auto record = config_.find_record(offer->id)) {
+      return on_repeated_offer(stream_id, std::move(*offer), *record, now);
+    }
+  }
 
   std::optional<TransferReason> refuse;
   if (pending >= kMaxPendingOffers) {
@@ -351,12 +406,7 @@ bool Engine::reject(std::uint32_t stream_id, Clock::time_point now) {
       (t->state != TransferState::kOffered && t->state != TransferState::kQueued)) {
     return false;
   }
-  TransferEvent ev;
-  ev.kind = TransferEvent::Kind::kFailed;
-  ev.stream_id = stream_id;
-  ev.direction = Direction::kReceive;
-  ev.name = t->offer.name;
-  ev.size = t->offer.size;
+  TransferEvent ev = event_for(*t, TransferEvent::Kind::kFailed);
   ev.reason = TransferReason::kDeclined;
   end(stream_id, OutFrame{FrameType::kTransferReject, stream_id, encode_reason(TransferReason::kDeclined)},
       std::move(ev));
@@ -377,14 +427,10 @@ void Engine::activate_queued(Clock::time_point now) {
 }
 
 void Engine::activate(Transfer& t, Clock::time_point now) {
-  t.sink = config_.open_sink ? config_.open_sink(t.offer) : nullptr;
+  const auto& open = t.repeat && config_.reopen_sink ? config_.reopen_sink : config_.open_sink;
+  t.sink = open ? open(t.offer) : nullptr;
   if (!t.sink) {
-    TransferEvent ev;
-    ev.kind = TransferEvent::Kind::kFailed;
-    ev.stream_id = t.stream;
-    ev.direction = t.dir;
-    ev.name = t.offer.name;
-    ev.size = t.offer.size;
+    TransferEvent ev = event_for(t, TransferEvent::Kind::kFailed);
     ev.reason = TransferReason::kIoError;
     end(t.stream, OutFrame{FrameType::kTransferReject, t.stream, encode_reason(TransferReason::kIoError)},
         std::move(ev));
@@ -438,8 +484,84 @@ ErrorCode Engine::on_hash_list(Transfer& t, std::span<const std::uint8_t> payloa
     return ErrorCode::kNoError;
   }
   t.state = TransferState::kChunks;
+  if (t.repeat) {
+    t.checking = true;  // §3.3.7: find what the partial file already holds first
+    return ErrorCode::kNoError;
+  }
   request_chunks(t);
   return ErrorCode::kNoError;
+}
+
+ErrorCode Engine::on_repeated_offer(std::uint32_t stream_id, Offer offer,
+                                    const ResumeRecord& record, Clock::time_point now) {
+  // §3.3.7: the user's consent covers exactly the file that was first offered.
+  if (offer.name != record.offer.name || offer.size != record.offer.size ||
+      offer.root != record.offer.root) {
+    return fatal();
+  }
+  auto t = std::make_unique<Transfer>();
+  t->stream = stream_id;
+  t->dir = Direction::kReceive;
+  t->count = chunk_count(offer.size);
+  t->offer = std::move(offer);
+  t->started = t->last_activity = now;
+  t->repeat = true;
+  if (record.completed) {  // the sender missed our TRANSFER_COMPLETE
+    queue(FrameType::kTransferComplete, stream_id);
+    events_.push_back(event_for(*t, TransferEvent::Kind::kCompleted));
+    return ErrorCode::kNoError;
+  }
+  // §3.3.2 step 4, for the bytes still to be written.
+  const std::uint64_t left = t->offer.size - std::min(record.partial_bytes, t->offer.size);
+  if (config_.fits_free_space && !config_.fits_free_space(left)) {
+    queue(FrameType::kTransferReject, stream_id, encode_reason(TransferReason::kInsufficientSpace));
+    TransferEvent ev = event_for(*t, TransferEvent::Kind::kFailed);
+    ev.reason = TransferReason::kInsufficientSpace;
+    events_.push_back(std::move(ev));
+    return ErrorCode::kNoError;
+  }
+  t->state = TransferState::kQueued;  // accepted before; the user is not asked again
+  events_.push_back(event_for(*t, TransferEvent::Kind::kResumed));
+  transfers_.emplace(stream_id, std::move(t));
+  activate_queued(now);
+  return ErrorCode::kNoError;
+}
+
+std::optional<OutFrame> Engine::check_partial(Transfer& t) {
+  const auto span_first = static_cast<std::uint32_t>(t.resume_covered);
+  const std::uint32_t n = resume_span(t.count, span_first);
+  const auto batch = static_cast<std::uint32_t>(
+      std::min<std::uint64_t>(kResumeCheckBatch, span_first + n - t.check_next));
+  const auto first = static_cast<std::uint32_t>(t.check_next);
+  const auto bits = t.sink->present(t.leaves, t.offer.size, first, batch);
+  if (!bits || bits->size() != batch) {
+    fail(t, TransferReason::kIoError, true, false);
+    return std::nullopt;
+  }
+  for (std::uint32_t k = 0; k < batch; ++k) {
+    const bool have = (*bits)[k];
+    t.resume_bits.push_back(have);
+    if (!have) continue;
+    t.chunks[first + k] = kHave;
+    t.bytes_done += chunk_length(t.offer.size, first + k);
+    ++t.done_chunks;
+  }
+  t.check_next += batch;
+  if (t.check_next < std::uint64_t{span_first} + n) return std::nullopt;  // more to check first
+
+  OutFrame f{FrameType::kTransferResume, t.stream, encode_resume(span_first, t.resume_bits)};
+  t.resume_bits.clear();
+  t.resume_covered = t.check_next;
+  t.last_activity = now_;
+  if (t.check_next == t.count) {
+    t.checking = false;
+    if (t.done_chunks == t.count) {
+      finish_incoming(t);  // queues TRANSFER_COMPLETE after this frame; ends t
+    } else {
+      request_chunks(t);
+    }
+  }
+  return f;
 }
 
 void Engine::request_chunks(Transfer& t) {
@@ -450,6 +572,7 @@ void Engine::request_chunks(Transfer& t) {
       t.retry_queue.pop_front();
     } else if (t.next_new < t.count) {
       index = static_cast<std::uint32_t>(t.next_new++);
+      if (t.chunks[index] == kHave) continue;  // found in the partial file (§3.3.7)
     } else {
       break;
     }
@@ -508,12 +631,7 @@ void Engine::finish_incoming(Transfer& t) {
     return;
   }
   t.sink.reset();  // the file is no longer ours to discard
-  TransferEvent ev;
-  ev.kind = TransferEvent::Kind::kCompleted;
-  ev.stream_id = t.stream;
-  ev.direction = t.dir;
-  ev.name = t.offer.name;
-  ev.size = t.offer.size;
+  TransferEvent ev = event_for(t, TransferEvent::Kind::kCompleted);
   ev.final_path = std::move(final_path);
   end(t.stream, OutFrame{FrameType::kTransferComplete, t.stream, {}}, std::move(ev));
 }
@@ -542,14 +660,17 @@ void Engine::cancel_all(Clock::time_point now) {
 
 void Engine::abort_all() {
   for (auto& [id, t] : transfers_) {
-    if (t->sink) t->sink->discard();
-    TransferEvent ev;
-    ev.kind = TransferEvent::Kind::kFailed;
-    ev.stream_id = id;
-    ev.direction = t->dir;
-    ev.name = t->offer.name;
-    ev.size = t->offer.size;
+    const bool keep = resumable(*t);
+    if (t->sink) {
+      if (keep) {
+        t->sink->keep();
+      } else {
+        t->sink->discard();
+      }
+    }
+    TransferEvent ev = event_for(*t, TransferEvent::Kind::kFailed);
     ev.connection_lost = true;
+    ev.resumable = keep;
     events_.push_back(std::move(ev));
   }
   transfers_.clear();
@@ -561,10 +682,7 @@ ErrorCode Engine::on_frame(FrameType type, std::uint32_t stream_id,
   now_ = now;
   if (failed_) return ErrorCode::kProtocolError;
   const auto raw = static_cast<std::uint8_t>(type);
-  if (stream_id < framing::kFirstTransferStream || raw < 0x20 || raw > 0x29 ||
-      type == FrameType::kTransferResume) {
-    return fatal();  // TRANSFER_RESUME is Phase 3
-  }
+  if (stream_id < framing::kFirstTransferStream || raw < 0x20 || raw > 0x29) return fatal();
   const bool own = ((stream_id % 2) == 0) == config_.bulk_initiator;
   if (type == FrameType::kTransferOffer) {
     if (own) return fatal();
@@ -582,7 +700,7 @@ ErrorCode Engine::on_frame(FrameType type, std::uint32_t stream_id,
 }
 
 bool Engine::has_work(const Transfer& t) {
-  if (t.dir != Direction::kSend) return false;
+  if (t.dir == Direction::kReceive) return t.checking;
   if (t.state == TransferState::kHashes) return true;
   return t.state == TransferState::kChunks && (t.current || !t.requests.empty());
 }
@@ -628,13 +746,18 @@ std::optional<Clock::time_point> Engine::deadline(const Transfer& t) {
   if (t.dir == Direction::kReceive) {
     switch (t.state) {
       case TransferState::kOffered: return t.started + kOfferTimeout;
-      case TransferState::kHashes:
-      case TransferState::kChunks: return t.last_activity + kStallTimeout;
+      case TransferState::kHashes: return t.last_activity + kStallTimeout;
+      case TransferState::kChunks:
+        if (t.checking) return std::nullopt;  // we owe the peer TRANSFER_RESUME
+        return t.last_activity + kStallTimeout;
       default: return std::nullopt;  // kQueued waits for a slot, not for the peer
     }
   }
   switch (t.state) {
-    case TransferState::kOffered: return t.started + kOfferTimeout + kSenderOfferGrace;
+    case TransferState::kOffered:
+      // §3.3.7: a repeated offer may wait for a slot; the receiver times it out.
+      if (t.repeat) return std::nullopt;
+      return t.started + kOfferTimeout + kSenderOfferGrace;
     case TransferState::kFinishing: return t.last_activity + kStallTimeout;
     case TransferState::kHashes:
     case TransferState::kChunks:
@@ -646,12 +769,7 @@ std::optional<Clock::time_point> Engine::deadline(const Transfer& t) {
 
 void Engine::on_deadline(Transfer& t) {
   if (t.dir == Direction::kReceive && t.state == TransferState::kOffered) {
-    TransferEvent ev;
-    ev.kind = TransferEvent::Kind::kFailed;
-    ev.stream_id = t.stream;
-    ev.direction = t.dir;
-    ev.name = t.offer.name;
-    ev.size = t.offer.size;
+    TransferEvent ev = event_for(t, TransferEvent::Kind::kFailed);
     ev.reason = TransferReason::kTimeout;
     end(t.stream, OutFrame{FrameType::kTransferReject, t.stream, encode_reason(TransferReason::kTimeout)},
         std::move(ev));

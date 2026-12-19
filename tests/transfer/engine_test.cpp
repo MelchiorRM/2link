@@ -1,8 +1,9 @@
-// Spec v0.2 §3.3 transfer engine (threat model F3, F5, F7, F9).
+// Spec v0.3 §3.3 transfer engine (threat model F3, F5, F7, F9, F13).
 
 #include "twolink/transfer/engine.hpp"
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -49,6 +50,9 @@ struct SinkState {
   std::string local_name;
   bool fail_writes = false;
   bool fail_finish = false;
+  bool kept = false;        // keep(): interrupted, resumable
+  bool fail_check = false;  // present() fails
+  int checks = 0;           // present() calls
 };
 
 class MemorySink final : public ChunkSink {
@@ -71,6 +75,21 @@ class MemorySink final : public ChunkSink {
     s_->discarded = true;
     s_->data.clear();
   }
+  std::optional<std::vector<bool>> present(std::span<const Hash> leaves, std::uint64_t size,
+                                           std::uint32_t first, std::uint32_t count) override {
+    ++s_->checks;
+    if (s_->fail_check) return std::nullopt;
+    std::vector<bool> v(count);
+    for (std::uint32_t k = 0; k < count; ++k) {
+      const std::uint64_t i = std::uint64_t{first} + k;
+      const auto len = chunk_length(size, i);
+      const std::uint64_t off = i * kChunkSize;
+      v[k] = s_->data.size() >= off + len &&
+             leaf_hash({s_->data.data() + off, len}) == leaves[static_cast<std::size_t>(i)];
+    }
+    return v;
+  }
+  void keep() noexcept override { s_->kept = true; }
 
  private:
   std::shared_ptr<SinkState> s_;
@@ -97,21 +116,41 @@ class EnginePair : public ::testing::Test {
       sinks_.push_back(std::make_shared<SinkState>());
       return std::make_unique<MemorySink>(sinks_.back());
     };
+    c.resume = resume_;
+    c.find_record = [this](const TransferId& id) -> std::optional<ResumeRecord> {
+      const auto it = records_.find(id);
+      if (it == records_.end()) return std::nullopt;
+      return it->second;
+    };
+    c.reopen_sink = [this](const Offer&) -> std::unique_ptr<ChunkSink> {
+      ++reopens_;
+      sinks_.push_back(partial_ ? partial_ : std::make_shared<SinkState>());
+      return std::make_unique<MemorySink>(sinks_.back());
+    };
     return c;
   }
 
-  std::uint32_t send(Engine& from, const std::vector<std::uint8_t>& data, std::string name = "f.bin") {
-    auto shared = std::make_shared<std::vector<std::uint8_t>>(data);
-    sources_.push_back(shared);
+  Offer make_offer(const std::vector<std::uint8_t>& data, std::string name = "f.bin") {
     Offer o;
     o.id.fill(static_cast<std::uint8_t>(++offers_));
     o.name = std::move(name);
     o.size = data.size();
-    auto leaves = leaves_of(data);
-    o.root = merkle_root(leaves);
-    const auto id = from.offer(o, std::move(leaves), std::make_unique<MemorySource>(shared), now_);
+    o.root = merkle_root(leaves_of(data));
+    return o;
+  }
+
+  std::uint32_t offer_file(Engine& from, const std::vector<std::uint8_t>& data, const Offer& o,
+                           bool repeat) {
+    auto shared = std::make_shared<std::vector<std::uint8_t>>(data);
+    sources_.push_back(shared);
+    const auto id =
+        from.offer(o, leaves_of(data), std::make_unique<MemorySource>(shared), now_, repeat);
     EXPECT_TRUE(id);
     return id.value_or(0);
+  }
+
+  std::uint32_t send(Engine& from, const std::vector<std::uint8_t>& data, std::string name = "f.bin") {
+    return offer_file(from, data, make_offer(data, std::move(name)), false);
   }
 
   // Moves frames both ways until both are idle. Returns the first error.
@@ -129,7 +168,8 @@ class EnginePair : public ::testing::Test {
         const ErrorCode e = to.on_frame(f->type, f->stream_id, f->payload, now_);
         if (e != ErrorCode::kNoError) return e;
       }
-      if (!moved) return ErrorCode::kNoError;
+      // An engine checking a partial file may produce nothing for a call or two.
+      if (!moved && !a_->has_output() && !b_->has_output()) return ErrorCode::kNoError;
     }
     return ErrorCode::kInternalError;
   }
@@ -166,6 +206,11 @@ class EnginePair : public ::testing::Test {
   bool fits_ = true;
   bool sink_available_ = true;
   int offers_ = 0;
+  // Resume (§3.3.7).
+  bool resume_ = false;
+  std::map<TransferId, ResumeRecord> records_;  // b's records
+  std::shared_ptr<SinkState> partial_;         // what reopen_sink finds on disk
+  int reopens_ = 0;
 };
 
 TEST_F(EnginePair, F12_RoundTripSizes) {
@@ -803,6 +848,348 @@ TEST_F(EnginePair, F9_QueuedTransferHasNoStallTimer) {
   const auto infos = b_->transfers();
   ASSERT_EQ(infos.size(), 1u);
   EXPECT_EQ(infos[0].state, TransferState::kHashes);
+}
+
+// --- Resume (spec v0.3 §3.3.7, F13) -------------------------------------------
+
+class Resume : public EnginePair {
+ protected:
+  Resume() {
+    resume_ = true;
+    rebuild();
+  }
+  // b has a record of `o` and a partial file holding the chunks in `have`.
+  void interrupted(const Offer& o, const std::vector<std::uint8_t>& data,
+                   const std::vector<std::uint32_t>& have) {
+    partial_ = std::make_shared<SinkState>();
+    partial_->data.assign(data.size(), 0);
+    for (const auto i : have) {
+      const auto off = std::size_t{i} * kChunkSize;
+      std::copy_n(data.begin() + static_cast<std::ptrdiff_t>(off), chunk_length(data.size(), i),
+                  partial_->data.begin() + static_cast<std::ptrdiff_t>(off));
+    }
+    records_[o.id] = ResumeRecord{o, false, data.size()};
+  }
+  std::vector<std::uint32_t> requested() {
+    std::vector<std::uint32_t> out;
+    for (const auto& f : wire_) {
+      if (f.type == FrameType::kChunkRequest) out.push_back(*decode_chunk_index(f.payload));
+    }
+    return out;
+  }
+  void record_wire() {
+    on_wire_ = [this](bool, OutFrame& f) { wire_.push_back(f); };
+  }
+  std::vector<OutFrame> wire_;
+};
+
+TEST_F(Resume, SendsOnlyMissingChunksWithoutAskingTheUser) {
+  const auto data = pattern(6 * kChunkSize + 77);  // 7 chunks
+  const Offer o = make_offer(data);
+  interrupted(o, data, {0, 1, 2, 4});
+  record_wire();
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+
+  auto bev = b_->take_events();
+  EXPECT_FALSE(event(bev, Kind::kOffered));  // the user is not asked again
+  ASSERT_TRUE(event(bev, Kind::kResumed));
+  ASSERT_TRUE(event(bev, Kind::kCompleted));
+  EXPECT_EQ(event(bev, Kind::kCompleted)->final_path, "/downloads/f.bin");
+  EXPECT_EQ(event(bev, Kind::kResumed)->id, o.id);
+  EXPECT_EQ(reopens_, 1);
+  EXPECT_TRUE(partial_->finished);
+  EXPECT_EQ(partial_->data, data);
+  EXPECT_EQ(requested(), (std::vector<std::uint32_t>{3, 5, 6}));
+  EXPECT_EQ(frames_[static_cast<std::uint8_t>(FrameType::kTransferResume)], 1);
+
+  auto aev = a_->take_events();
+  ASSERT_TRUE(event(aev, Kind::kAccepted));
+  EXPECT_TRUE(event(aev, Kind::kAccepted)->resumed);
+  ASSERT_TRUE(event(aev, Kind::kCompleted));
+}
+
+TEST_F(Resume, InterruptedTransferKeepsItsFileAndResumes) {  // R1-style, in memory
+  const auto data = pattern(12 * kChunkSize);
+  const Offer o = make_offer(data);
+  const auto id = offer_file(*a_, data, o, false);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  ASSERT_TRUE(b_->accept(id, now_));
+  ASSERT_EQ(pump(20), ErrorCode::kInternalError);  // part of the chunks
+
+  b_->abort_all();
+  a_->abort_all();
+  auto bev = b_->take_events();
+  ASSERT_TRUE(event(bev, Kind::kFailed));
+  EXPECT_TRUE(event(bev, Kind::kFailed)->resumable);
+  EXPECT_TRUE(event(bev, Kind::kFailed)->connection_lost);
+  auto aev = a_->take_events();
+  EXPECT_TRUE(event(aev, Kind::kFailed)->resumable);
+  ASSERT_EQ(sinks_.size(), 1u);
+  EXPECT_TRUE(sinks_[0]->kept);
+  EXPECT_FALSE(sinks_[0]->discarded);
+
+  // Reconnect: new engines, b finds its record and the kept file.
+  partial_ = sinks_[0];
+  records_[o.id] = ResumeRecord{o, false, partial_->data.size()};
+  rebuild();
+  record_wire();
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  EXPECT_TRUE(partial_->finished);
+  EXPECT_EQ(partial_->data, data);
+  EXPECT_LT(requested().size(), 12u);  // verified chunks were not sent again
+  EXPECT_FALSE(requested().empty());
+}
+
+TEST_F(Resume, F6_ModifiedChunkIsFetchedAgain) {
+  const auto data = pattern(4 * kChunkSize);
+  const Offer o = make_offer(data);
+  interrupted(o, data, {0, 1, 2, 3});
+  partial_->data[2 * kChunkSize + 9] ^= 0x10;  // changed on disk while interrupted
+  record_wire();
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  EXPECT_EQ(requested(), (std::vector<std::uint32_t>{2}));
+  EXPECT_EQ(partial_->data, data);
+}
+
+TEST_F(Resume, EverythingPresentCompletesWithoutRequests) {
+  const auto data = pattern(3 * kChunkSize);
+  const Offer o = make_offer(data);
+  interrupted(o, data, {0, 1, 2});
+  record_wire();
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  EXPECT_TRUE(requested().empty());
+  EXPECT_TRUE(partial_->finished);
+  auto aev = a_->take_events();
+  EXPECT_TRUE(event(aev, Kind::kCompleted));
+}
+
+TEST_F(Resume, MissingPartialFileStartsOver) {
+  const auto data = pattern(3 * kChunkSize);
+  const Offer o = make_offer(data);
+  records_[o.id] = ResumeRecord{o, false, 0};  // record, but the file is gone
+  record_wire();
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  EXPECT_EQ(requested().size(), 3u);
+  ASSERT_EQ(sinks_.size(), 1u);
+  EXPECT_EQ(sinks_[0]->data, data);
+}
+
+TEST_F(Resume, ChecksInBatchesAndSpansAcrossSeveralCalls) {
+  // 2 batches of kResumeCheckBatch chunks in one TRANSFER_RESUME.
+  const std::size_t chunks = kResumeCheckBatch + 4;
+  const auto data = pattern(chunks * kChunkSize);
+  const Offer o = make_offer(data);
+  std::vector<std::uint32_t> have;
+  for (std::uint32_t i = 0; i < chunks; ++i) {
+    if (i != 7 && i != chunks - 1) have.push_back(i);
+  }
+  interrupted(o, data, have);
+  record_wire();
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  EXPECT_EQ(partial_->checks, 2);
+  EXPECT_EQ(frames_[static_cast<std::uint8_t>(FrameType::kTransferResume)], 1);
+  EXPECT_EQ(requested(), (std::vector<std::uint32_t>{7, static_cast<std::uint32_t>(chunks - 1)}));
+  EXPECT_TRUE(partial_->finished);
+}
+
+TEST_F(Resume, F16_CompletedRecordAnswersComplete) {
+  const auto data = pattern(2 * kChunkSize);
+  const Offer o = make_offer(data);
+  records_[o.id] = ResumeRecord{o, true, 0};
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  auto aev = a_->take_events();
+  ASSERT_TRUE(event(aev, Kind::kCompleted));
+  EXPECT_TRUE(event(aev, Kind::kCompleted)->resumed);
+  auto bev = b_->take_events();
+  ASSERT_TRUE(event(bev, Kind::kCompleted));
+  EXPECT_TRUE(event(bev, Kind::kCompleted)->final_path.empty());
+  EXPECT_FALSE(event(bev, Kind::kOffered));
+  EXPECT_TRUE(sinks_.empty());  // nothing written
+  EXPECT_TRUE(a_->transfers().empty());
+  EXPECT_TRUE(b_->transfers().empty());
+}
+
+TEST_F(Resume, F13_RepeatedOfferMustMatchTheRecord) {
+  const auto data = pattern(2 * kChunkSize);
+  for (int field = 0; field < 3; ++field) {
+    rebuild();
+    const Offer o = make_offer(data);
+    Offer stored = o;
+    if (field == 0) stored.name = "other.bin";
+    if (field == 1) stored.size += 1;
+    if (field == 2) stored.root[0] ^= 1;
+    records_[o.id] = ResumeRecord{stored, false, 0};
+    offer_file(*a_, data, o, true);
+    EXPECT_EQ(pump(), ErrorCode::kProtocolError) << field;
+    EXPECT_TRUE(b_->failed());
+  }
+}
+
+TEST_F(Resume, F13_NoRecordAsksTheUser) {
+  const auto data = pattern(kChunkSize);
+  offer_file(*a_, data, make_offer(data), true);  // repeated, but b forgot it (expired)
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  auto bev = b_->take_events();
+  EXPECT_TRUE(event(bev, Kind::kOffered));
+  EXPECT_FALSE(event(bev, Kind::kResumed));
+}
+
+TEST_F(EnginePair, F17_WithoutTheFeatureBitNothingResumes) {
+  const auto data = pattern(2 * kChunkSize);
+  const Offer o = make_offer(data);
+  records_[o.id] = ResumeRecord{o, false, 0};  // resume_ is false
+  const auto id = offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  auto bev = b_->take_events();
+  EXPECT_TRUE(event(bev, Kind::kOffered));  // asked as usual
+  ASSERT_TRUE(b_->accept(id, now_));
+  ASSERT_EQ(pump(10), ErrorCode::kInternalError);
+  b_->abort_all();
+  bev = b_->take_events();
+  EXPECT_FALSE(event(bev, Kind::kFailed)->resumable);
+  EXPECT_TRUE(sinks_[0]->discarded);  // as in v0.2
+}
+
+TEST_F(Resume, UnansweredOffersAreNotResumable) {
+  send(*a_, pattern(10));
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  a_->abort_all();
+  b_->abort_all();
+  auto aev = a_->take_events();
+  auto bev = b_->take_events();
+  EXPECT_FALSE(event(aev, Kind::kFailed)->resumable);
+  EXPECT_FALSE(event(bev, Kind::kFailed)->resumable);
+}
+
+TEST_F(Resume, CheckFailureCancelsWithIoError) {
+  const auto data = pattern(2 * kChunkSize);
+  const Offer o = make_offer(data);
+  interrupted(o, data, {0});
+  partial_->fail_check = true;
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  auto aev = a_->take_events();
+  ASSERT_TRUE(event(aev, Kind::kFailed));
+  EXPECT_EQ(event(aev, Kind::kFailed)->reason, TransferReason::kIoError);
+  EXPECT_TRUE(event(aev, Kind::kFailed)->by_peer);
+}
+
+TEST_F(Resume, SpaceCheckCountsOnlyWhatIsMissing) {
+  const auto data = pattern(4 * kChunkSize);
+  const Offer o = make_offer(data);
+  interrupted(o, data, {0, 1});
+  records_[o.id].partial_bytes = 3 * kChunkSize;
+  std::vector<std::uint64_t> asked;
+  b_ = std::make_unique<Engine>([&] {
+    EngineConfig c = config(false);
+    c.fits_free_space = [&](std::uint64_t n) {
+      asked.push_back(n);
+      return false;
+    };
+    return c;
+  }());
+  offer_file(*a_, data, o, true);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  EXPECT_EQ(asked, (std::vector<std::uint64_t>{kChunkSize}));
+  auto aev = a_->take_events();
+  EXPECT_EQ(event(aev, Kind::kFailed)->reason, TransferReason::kInsufficientSpace);
+}
+
+TEST_F(Resume, F9_RepeatedOfferHasNoSenderTimeoutAndCheckingHasNoStallTimer) {
+  const auto data = pattern(2 * kChunkSize);
+  offer_file(*a_, data, make_offer(data), true);
+  EXPECT_FALSE(a_->next_deadline());  // the receiver times out an unanswered offer
+}
+
+// Fatal TRANSFER_RESUME frames at the sender (F15).
+class ResumeSenderRules : public Resume {
+ protected:
+  // A repeated offer of 3 chunks, accepted, hash list sent.
+  void SetUp() override {
+    data_ = pattern(3 * kChunkSize);
+    id_ = offer_file(*a_, data_, make_offer(data_), true);
+    for (const auto& f : drain(*a_)) (void)f;
+    ASSERT_EQ(a_->on_frame(FrameType::kTransferAccept, id_, {}, now_), ErrorCode::kNoError);
+    while (a_->next_frame(now_)) {
+    }
+  }
+  ErrorCode resume(std::uint32_t first, std::vector<bool> bits) {
+    return a_->on_frame(FrameType::kTransferResume, id_, encode_resume(first, bits), now_);
+  }
+  ErrorCode raw(Bytes payload) {
+    return a_->on_frame(FrameType::kTransferResume, id_, payload, now_);
+  }
+  std::vector<std::uint8_t> data_;
+  std::uint32_t id_ = 0;
+};
+
+TEST_F(ResumeSenderRules, ValidFrameMarksChunksAcknowledged) {
+  ASSERT_EQ(resume(0, {true, false, true}), ErrorCode::kNoError);
+  const auto info = a_->transfers();
+  ASSERT_EQ(info.size(), 1u);
+  EXPECT_EQ(info[0].bytes_done, 2ull * kChunkSize);
+  // Only chunk 1 may be requested now; 0 and 2 count as acknowledged.
+  EXPECT_EQ(a_->on_frame(FrameType::kChunkRequest, id_, encode_chunk_index(0), now_),
+            ErrorCode::kProtocolError);
+}
+
+TEST_F(ResumeSenderRules, F15_WrongLength) {
+  EXPECT_EQ(raw({0, 0, 0, 0, 0x01, 0x00}), ErrorCode::kProtocolError);  // 2 bytes for 3 chunks
+}
+
+TEST_F(ResumeSenderRules, F15_UnusedBitsSet) {
+  EXPECT_EQ(raw({0, 0, 0, 0, 0x08}), ErrorCode::kProtocolError);  // bit 3 of 3 chunks
+}
+
+TEST_F(ResumeSenderRules, F15_WrongFirstIndex) {
+  EXPECT_EQ(resume(1, {true, true}), ErrorCode::kProtocolError);
+}
+
+TEST_F(ResumeSenderRules, F15_SecondFrameAfterEverythingIsCovered) {
+  ASSERT_EQ(resume(0, {false, false, false}), ErrorCode::kNoError);
+  EXPECT_EQ(resume(0, {false, false, false}), ErrorCode::kProtocolError);
+}
+
+TEST_F(ResumeSenderRules, F15_AfterAChunkRequest) {
+  ASSERT_EQ(a_->on_frame(FrameType::kChunkRequest, id_, encode_chunk_index(0), now_),
+            ErrorCode::kNoError);
+  EXPECT_EQ(resume(0, {false, false, false}), ErrorCode::kProtocolError);
+}
+
+TEST_F(ResumeSenderRules, F15_MalformedPayload) {
+  EXPECT_EQ(raw({0, 0, 0}), ErrorCode::kProtocolError);
+  EXPECT_EQ(raw({0, 0, 0, 0}), ErrorCode::kProtocolError);  // no bitmap
+}
+
+TEST_F(EnginePair, F15_ResumeOnAFirstOfferIsFatal) {
+  const auto id = send(*a_, pattern(kChunkSize));
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  ASSERT_TRUE(b_->accept(id, now_));
+  ASSERT_EQ(pump(), ErrorCode::kNoError);  // finished: 1 chunk
+  const auto id2 = send(*a_, pattern(2 * kChunkSize));
+  for (const auto& f : drain(*a_)) (void)f;
+  ASSERT_EQ(a_->on_frame(FrameType::kTransferAccept, id2, {}, now_), ErrorCode::kNoError);
+  while (a_->next_frame(now_)) {
+  }
+  EXPECT_EQ(a_->on_frame(FrameType::kTransferResume, id2, encode_resume(0, {false, false}), now_),
+            ErrorCode::kProtocolError);
+}
+
+TEST_F(EnginePair, F15_ResumeFromTheSenderIsFatalAtTheReceiver) {
+  const auto data = pattern(kChunkSize);
+  const auto id = send(*a_, data);
+  ASSERT_EQ(pump(), ErrorCode::kNoError);
+  ASSERT_TRUE(b_->accept(id, now_));
+  for (const auto& f : drain(*b_)) (void)f;
+  EXPECT_EQ(b_->on_frame(FrameType::kTransferResume, id, encode_resume(0, {true}), now_),
+            ErrorCode::kProtocolError);
 }
 
 }  // namespace

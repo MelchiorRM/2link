@@ -1,6 +1,6 @@
 #pragma once
 
-// Transfer engine, spec v0.2 §3.3 (threat model F3, F5, F7, F9).
+// Transfer engine, spec v0.3 §3.3 (threat model F3, F5, F7, F9, F13).
 //
 // One Engine serves the transfer streams of one bulk connection, in both
 // directions. Like connection::Connection it is pure: the caller feeds it
@@ -15,6 +15,15 @@
 //
 // Protocol violations make on_frame() return kProtocolError. The caller must
 // then close the connection; the engine ignores everything afterwards.
+//
+// Resume (§3.3.7) needs both peers to announce TRANSFER_RESUME
+// (EngineConfig::resume). The caller keeps the records (TransferStore): it
+// repeats offers with offer(..., repeat = true) and answers find_record() for
+// the receiver. The engine checks a resumed partial file in batches of
+// kResumeCheckBatch chunks, one batch per next_frame() call that has nothing
+// else to send; while has_output() is true and next_frame() returned nothing,
+// the caller should call next_frame() again soon (without waiting for the
+// connection to drain).
 
 #include <chrono>
 #include <cstdint>
@@ -38,6 +47,9 @@ namespace twolink::transfer {
 
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
+
+// Chunks of a resumed partial file hashed per next_frame() call (64 MiB).
+inline constexpr std::uint32_t kResumeCheckBatch = 256;
 
 // §6.5, §6.6.
 inline constexpr Clock::duration kOfferTimeout = 300s;
@@ -65,6 +77,20 @@ class ChunkSink {
                                          std::string& final_path_utf8) = 0;
   // The transfer failed: delete what was written.
   virtual void discard() noexcept = 0;
+  // Resume (§3.3.7): for chunks [first, first + count), whether the file
+  // already holds them, checked against `leaves`. Nothing: reading failed.
+  // The default (a new, empty file) has none.
+  [[nodiscard]] virtual std::optional<std::vector<bool>> present(std::span<const Hash> leaves,
+                                                                 std::uint64_t size,
+                                                                 std::uint32_t first,
+                                                                 std::uint32_t count) {
+    static_cast<void>(leaves);
+    static_cast<void>(size);
+    static_cast<void>(first);
+    return std::vector<bool>(count, false);
+  }
+  // The transfer was interrupted but can be resumed: close the file and keep it.
+  virtual void keep() noexcept {}
 };
 
 [[nodiscard]] std::unique_ptr<ChunkSource> make_source(SourceFile file);
@@ -90,6 +116,7 @@ struct TransferInfo {
 struct TransferEvent {
   enum class Kind : std::uint8_t {
     kOffered,    // receiver: ask the user, then accept() or reject()
+    kResumed,    // receiver: a repeated offer matched a record; not asked (§3.3.7)
     kAccepted,   // sender: the peer accepted
     kCompleted,  // receiver: `final_path`; sender: the peer has the file
     kFailed,     // `reason`, `by_peer`; `connection_lost` after abort_all()
@@ -97,12 +124,27 @@ struct TransferEvent {
   Kind kind = Kind::kOffered;
   std::uint32_t stream_id = 0;
   Direction direction = Direction::kSend;
+  TransferId id{};
   std::string name;
   std::uint64_t size = 0;
+  Hash root{};
   std::string final_path;  // UTF-8
   TransferReason reason = TransferReason::kCancelled;
   bool by_peer = false;
   bool connection_lost = false;
+  // kFailed after abort_all(): the partial file and the record are kept.
+  bool resumable = false;
+  // kAccepted, kCompleted: of a repeated offer (§3.3.7). A receiver's
+  // kCompleted with `resumed` and no final_path answered a repeated offer of a
+  // file it had already finished.
+  bool resumed = false;
+};
+
+// What the receiver stored about a transfer (TransferStore), for find_record().
+struct ResumeRecord {
+  Offer offer;               // as first offered: the repeat must match it
+  bool completed = false;    // the file was finished
+  std::uint64_t partial_bytes = 0;  // size of the partial file, for the space check
 };
 
 struct OutFrame {
@@ -120,6 +162,15 @@ struct EngineConfig {
   // Called when an accepted offer becomes active. Nothing: the transfer is
   // rejected with IO_ERROR. Empty: every offer is rejected that way.
   std::function<std::unique_ptr<ChunkSink>(const Offer&)> open_sink;
+
+  // --- Resume (§3.3.7) ---
+  // Both peers announced TRANSFER_RESUME.
+  bool resume = false;
+  // Receiver: the record for a TRANSFER_ID from this peer, if any.
+  std::function<std::optional<ResumeRecord>(const TransferId&)> find_record;
+  // Receiver: reopens the partial file of a resumed transfer, or starts a new
+  // one if it is gone. Empty: open_sink is used.
+  std::function<std::unique_ptr<ChunkSink>(const Offer&)> reopen_sink;
 };
 
 class Engine {
@@ -135,9 +186,10 @@ class Engine {
   // Offers a file. `leaves` and offer.root come from hash_file(); offer.id is
   // random (CSPRNG) and offer.name passes is_valid_file_name(). Returns the
   // stream ID, or nothing if the inputs are inconsistent.
+  // `repeat`: the offer of an interrupted transfer, with its old ID (§3.3.7).
   [[nodiscard]] std::optional<std::uint32_t> offer(const Offer& offer, std::vector<Hash> leaves,
                                                    std::unique_ptr<ChunkSource> source,
-                                                   Clock::time_point now);
+                                                   Clock::time_point now, bool repeat = false);
 
   // --- Receiver -----------------------------------------------------------
   // The user's decision on a kOffered incoming transfer. False if there is no
@@ -150,7 +202,9 @@ class Engine {
   bool cancel(std::uint32_t stream_id, Clock::time_point now);
   // Program exit: cancels every transfer, queuing TRANSFER_CANCEL for each.
   void cancel_all(Clock::time_point now);
-  // The bulk connection is gone: every transfer fails, nothing is sent.
+  // The bulk connection is gone, or the program exits with resume on: every
+  // transfer fails and nothing is sent. With EngineConfig::resume, accepted
+  // transfers are reported `resumable` and their partial files kept.
   void abort_all();
 
   // A decrypted frame on a transfer stream (type 0x20..0x29). kNoError or
@@ -184,6 +238,12 @@ class Engine {
   void activate_queued(Clock::time_point now);
   void request_chunks(Transfer& t);
   void finish_incoming(Transfer& t);
+  ErrorCode on_resume(Transfer& t, std::span<const std::uint8_t> payload);
+  ErrorCode on_repeated_offer(std::uint32_t stream_id, Offer offer, const ResumeRecord& record,
+                              Clock::time_point now);
+  std::optional<OutFrame> check_partial(Transfer& t);
+  [[nodiscard]] static TransferEvent event_for(const Transfer& t, TransferEvent::Kind kind);
+  [[nodiscard]] bool resumable(const Transfer& t) const noexcept;
   std::optional<OutFrame> data_frame(Transfer& t, Clock::time_point now);
   // Ends a transfer: queues `frame` (REJECT / CANCEL / COMPLETE) unless empty,
   // reports the outcome and forgets the stream.

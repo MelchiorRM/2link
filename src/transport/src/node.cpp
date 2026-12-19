@@ -646,6 +646,17 @@ void Node::after_engine(const DeviceId& peer) {
   // Frames sent may have ended transfers (CANCEL / COMPLETE are reported at once).
   for (const auto& e : pl.engine->take_events()) report(peer, e);
 
+  // The engine checks a resumed partial file in batches between frames: if it
+  // has more to do but produced nothing, come back after other work.
+  const auto again_now = peers_.find(peer);
+  if (again_now != peers_.end() && again_now->second.engine &&
+      again_now->second.engine->has_output() && link->queued_bytes() < kBulkHighWater) {
+    asio::post(io_, [this, peer, alive = std::weak_ptr<bool>(alive_)] {
+      const auto token = alive.lock();
+      if (token && *token) after_engine(peer);
+    });
+  }
+
   const auto again = peers_.find(peer);
   if (again == peers_.end() || !again->second.engine || !again->second.engine_timer) return;
   auto timer = again->second.engine_timer;

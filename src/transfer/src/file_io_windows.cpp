@@ -126,6 +126,14 @@ std::optional<IncomingFile> IncomingFile::reopen(const std::filesystem::path& di
 
 const std::filesystem::path& IncomingFile::temp_path() const noexcept { return impl_->temp; }
 
+void IncomingFile::release() noexcept {
+  if (!impl_) return;
+  if (impl_->handle != INVALID_HANDLE_VALUE) {
+    CloseHandle(std::exchange(impl_->handle, INVALID_HANDLE_VALUE));
+  }
+  impl_->owned = false;
+}
+
 FileError IncomingFile::read_at(std::uint64_t offset, std::span<std::uint8_t> out,
                                 std::size_t& got) {
   got = 0;

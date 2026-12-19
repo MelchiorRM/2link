@@ -721,6 +721,10 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         out << "[" << name << "] offers " << file << " (" << format_size(e.size) << "). /accept "
             << e.stream_id << " or /reject " << e.stream_id << std::endl;
         return;
+      case K::kResumed:  // accepted before the connection was lost (§3.3.7)
+        started[e.stream_id] = std::chrono::steady_clock::now();
+        out << "(resuming " << file << ")" << std::endl;
+        return;
       case K::kAccepted:
         started[e.stream_id] = std::chrono::steady_clock::now();
         out << "(" << file << " accepted, sending)" << std::endl;

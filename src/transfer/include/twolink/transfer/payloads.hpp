@@ -28,6 +28,7 @@ inline constexpr std::size_t kMaxChunkData = 65'511;       // MAX_CHUNK_DATA
 inline constexpr std::size_t kMaxHashesPerFrame = 2'047;   // HASH_LIST
 inline constexpr std::uint32_t kMaxInflightChunks = 8;     // MAX_INFLIGHT_CHUNKS
 inline constexpr std::uint32_t kChunkRetryLimit = 2;       // CHUNK_RETRY_LIMIT
+inline constexpr std::uint32_t kResumeSpan = 4'096;         // RESUME_SPAN, chunks per TRANSFER_RESUME
 inline constexpr std::uint64_t kMaxFileSize = 64ull << 30; // MAX_FILE_SIZE default
 
 // TRANSFER_OFFER TLV tags (§3.3.2).
@@ -129,5 +130,30 @@ struct HashList {
 [[nodiscard]] Bytes encode_hash_list(std::uint32_t first_index, std::span<const Hash> hashes);
 [[nodiscard]] std::optional<HashList> decode_hash_list(
     std::span<const std::uint8_t> payload) noexcept;
+
+// TRANSFER_RESUME (v0.3 §3.3.7): first_index: u32, bitmap: [ceil(n / 8)],
+// n = min(kResumeSpan, chunk_count - first_index). Bit i % 8 (least significant
+// first) of byte i / 8 is set if chunk first_index + i is present.
+struct ResumeBitmap {
+  std::uint32_t first_index = 0;
+  std::span<const std::uint8_t> bitmap;  // into the payload
+
+  [[nodiscard]] bool present(std::size_t i) const noexcept {
+    return ((static_cast<unsigned>(bitmap[i / 8]) >> (i % 8)) & 1u) != 0;
+  }
+};
+
+// Precondition: 1 <= present.size() <= kResumeSpan.
+[[nodiscard]] Bytes encode_resume(std::uint32_t first_index, const std::vector<bool>& present);
+// Checks the layout that does not depend on the transfer: a bitmap of 1 to
+// kResumeSpan / 8 bytes. resume_span() and resume_bitmap_fits() check the rest.
+[[nodiscard]] std::optional<ResumeBitmap> decode_resume(
+    std::span<const std::uint8_t> payload) noexcept;
+// Chunks a TRANSFER_RESUME starting at first_index covers (0 if first_index is
+// not below chunk_count).
+[[nodiscard]] std::uint32_t resume_span(std::uint64_t chunk_count, std::uint32_t first_index) noexcept;
+// first_index is below chunk_count, the bitmap has exactly ceil(n / 8) bytes
+// and its unused bits are 0.
+[[nodiscard]] bool resume_bitmap_fits(const ResumeBitmap& r, std::uint64_t chunk_count) noexcept;
 
 }  // namespace twolink::transfer

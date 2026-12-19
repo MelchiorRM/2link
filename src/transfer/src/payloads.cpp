@@ -201,4 +201,36 @@ std::optional<HashList> decode_hash_list(std::span<const std::uint8_t> payload) 
   return l;
 }
 
+Bytes encode_resume(std::uint32_t first_index, const std::vector<bool>& present) {
+  assert(!present.empty() && present.size() <= kResumeSpan);
+  Bytes out(4 + (present.size() + 7) / 8, 0);
+  store_be<std::uint32_t>(std::span<std::uint8_t, 4>(out.data(), 4), first_index);
+  for (std::size_t i = 0; i < present.size(); ++i) {
+    if (present[i]) out[4 + i / 8] = static_cast<std::uint8_t>(out[4 + i / 8] | (1u << (i % 8u)));
+  }
+  return out;
+}
+
+std::optional<ResumeBitmap> decode_resume(std::span<const std::uint8_t> payload) noexcept {
+  ResumeBitmap r;
+  ByteReader reader(payload);
+  if (!reader.read(r.first_index)) return std::nullopt;
+  const std::size_t n = reader.remaining();
+  if (n == 0 || n > kResumeSpan / 8) return std::nullopt;
+  r.bitmap = payload.subspan(reader.position());
+  return r;
+}
+
+std::uint32_t resume_span(std::uint64_t chunk_count, std::uint32_t first_index) noexcept {
+  if (first_index >= chunk_count) return 0;
+  return static_cast<std::uint32_t>(std::min<std::uint64_t>(kResumeSpan, chunk_count - first_index));
+}
+
+bool resume_bitmap_fits(const ResumeBitmap& r, std::uint64_t chunk_count) noexcept {
+  const std::uint32_t n = resume_span(chunk_count, r.first_index);
+  if (n == 0 || r.bitmap.size() != (n + 7) / 8) return false;
+  const unsigned used = n % 8;  // bits used in the last byte, 0 = all
+  return used == 0 || (static_cast<unsigned>(r.bitmap.back()) >> used) == 0;
+}
+
 }  // namespace twolink::transfer

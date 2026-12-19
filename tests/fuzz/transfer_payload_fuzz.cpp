@@ -1,4 +1,4 @@
-// Fuzz target for the transfer payload decoders (spec v0.2 §3.3, test F11).
+// Fuzz target for the transfer payload decoders (spec v0.3 §3.3, tests F11, F15).
 // The first byte picks the frame type (low nibble: 0x20 + n), the rest is the
 // payload.
 //
@@ -6,9 +6,11 @@
 //  1. No crash, leak or UB (run under ASan/UBSan).
 //  2. An accepted offer has a valid FILE_NAME and re-encodes to an offer that
 //     decodes to the same value.
-//  3. Fixed-layout payloads (reason, chunk index, CHUNK_DATA, HASH_LIST)
-//     re-encode to exactly the input bytes, or for a reason to its canonical
-//     value.
+//  3. Fixed-layout payloads (reason, chunk index, CHUNK_DATA, HASH_LIST,
+//     TRANSFER_RESUME) re-encode to exactly the input bytes, or for a reason
+//     to its canonical value.
+//  4. A TRANSFER_RESUME that fits a chunk count covers exactly resume_span()
+//     chunks.
 
 #include <algorithm>
 #include <cstddef>
@@ -62,6 +64,21 @@ extern "C" int LLVMFuzzerTestOneInput(const std::uint8_t* data, std::size_t size
       if (!c) return 0;
       check(!c->data.empty() && c->data.size() <= kMaxChunkData);
       check(same(encode_chunk_data(c->index, c->offset, c->data), p));
+      break;
+    }
+    case 0x8: {  // TRANSFER_RESUME
+      const auto r = decode_resume(p);
+      if (!r) return 0;
+      check(!r->bitmap.empty() && r->bitmap.size() <= kResumeSpan / 8);
+      // The chunk count a transfer could have: derived from the input.
+      const std::uint64_t count = std::uint64_t{r->first_index} + r->bitmap.size() * 8 - (data[0] >> 5);
+      if (resume_bitmap_fits(*r, count)) {
+        const std::uint32_t n = resume_span(count, r->first_index);
+        check(n >= 1 && n <= kResumeSpan && r->bitmap.size() == (n + 7) / 8);
+        std::vector<bool> bits(n);
+        for (std::uint32_t i = 0; i < n; ++i) bits[i] = r->present(i);
+        check(same(encode_resume(r->first_index, bits), p));
+      }
       break;
     }
     case 0x9: {  // HASH_LIST

@@ -84,6 +84,9 @@ class IncomingFile {
 
   // Closes and deletes the temporary file. Idempotent.
   void discard() noexcept;
+  // Closes the temporary file and keeps it, for an interrupted transfer that
+  // can be resumed (spec v0.3 §3.3.7). Idempotent.
+  void release() noexcept;
 
   [[nodiscard]] const std::filesystem::path& temp_path() const noexcept;
 
