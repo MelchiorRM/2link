@@ -41,6 +41,23 @@ std::string temp_file_name(const TransferId& id) {
   return s + ".part";
 }
 
+std::vector<bool> present_chunks(IncomingFile& file, std::span<const Hash> leaves,
+                                 std::uint64_t size, std::uint32_t first, std::uint32_t count,
+                                 FileError& error) {
+  std::vector<bool> present(count, false);
+  std::vector<std::uint8_t> buf(kChunkSize);
+  for (std::uint32_t k = 0; k < count; ++k) {
+    const std::uint64_t i = std::uint64_t{first} + k;
+    const auto len = chunk_length(size, i);
+    std::size_t got = 0;
+    error = file.read_at(i * kChunkSize, {buf.data(), len}, got);
+    if (error != FileError::kOk) return {};
+    present[k] = got == len && leaf_hash({buf.data(), len}) == leaves[static_cast<std::size_t>(i)];
+  }
+  error = FileError::kOk;
+  return present;
+}
+
 std::optional<FileHashes> hash_file(SourceFile& file, FileError& error) {
   FileHashes out;
   const std::uint64_t size = file.size();

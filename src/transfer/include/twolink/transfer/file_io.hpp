@@ -54,6 +54,16 @@ class IncomingFile {
                                                           const TransferId& id,
                                                           FileError& error);
 
+  // Reopens the temporary file of an interrupted transfer (spec v0.3 §3.3.7,
+  // threat model F6). Refuses (kNotRegular) a symbolic link or other reparse
+  // point, anything but a regular file, a file with more than one hard link
+  // (writing would change the other name too), and on POSIX a file owned by
+  // someone else. Cuts the file to `size` if it is longer, so bytes appended
+  // to it cannot end up in the final file. kNotFound if there is none.
+  [[nodiscard]] static std::optional<IncomingFile> reopen(const std::filesystem::path& dir,
+                                                          const TransferId& id, std::uint64_t size,
+                                                          FileError& error);
+
   IncomingFile(IncomingFile&&) noexcept;
   IncomingFile& operator=(IncomingFile&&) noexcept;
   IncomingFile(const IncomingFile&) = delete;
@@ -61,6 +71,9 @@ class IncomingFile {
   ~IncomingFile();  // discard() unless finished
 
   [[nodiscard]] FileError write_at(std::uint64_t offset, std::span<const std::uint8_t> data);
+  // Reads up to out.size() bytes at offset; `got` is less at the end of the file.
+  [[nodiscard]] FileError read_at(std::uint64_t offset, std::span<std::uint8_t> out,
+                                  std::size_t& got);
 
   // Flushes to disk, drops the owner-only mode for 0666 masked by the umask
   // (never executable), marks the file as downloaded on Windows, and renames it
@@ -102,6 +115,18 @@ class SourceFile {
   explicit SourceFile(std::unique_ptr<Impl> impl);
   std::unique_ptr<Impl> impl_;
 };
+
+// Deletes dir/temp_file_name(id) of an expired or unusable transfer, without
+// following a link. True if it is gone (also when there was none).
+bool remove_partial(const std::filesystem::path& dir, const TransferId& id) noexcept;
+
+// Resume check (§3.3.7): for chunks [first, first + count), whether the partial
+// file holds the whole chunk and it matches its leaf hash. Chunks past the end
+// of the file are missing. Precondition: leaves.size() == chunk_count(size)
+// and first + count <= leaves.size().
+[[nodiscard]] std::vector<bool> present_chunks(IncomingFile& file, std::span<const Hash> leaves,
+                                               std::uint64_t size, std::uint32_t first,
+                                               std::uint32_t count, FileError& error);
 
 struct FileHashes {
   std::vector<Hash> leaves;

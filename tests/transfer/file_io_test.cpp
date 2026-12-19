@@ -245,5 +245,123 @@ TEST_F(FileIoTest, UnicodeFinalName) {
   EXPECT_EQ(path_to_utf8(final_path.filename()), name);
 }
 
+// --- resume: reopening and checking a partial file (spec v0.3 §3.3.7, F6) ---------
+
+std::vector<Hash> leaves_of(const std::vector<std::uint8_t>& data) {
+  std::vector<Hash> leaves;
+  for (std::uint64_t i = 0; i < chunk_count(data.size()); ++i) {
+    leaves.push_back(leaf_hash({data.data() + i * kChunkSize, chunk_length(data.size(), i)}));
+  }
+  return leaves;
+}
+
+TEST_F(FileIoTest, ReopenKeepsTheDataAndChecksChunks) {
+  const auto data = pattern(3 * kChunkSize + 100);  // 4 chunks, the last one short
+  const auto leaves = leaves_of(data);
+  {
+    FileError err{};
+    auto f = IncomingFile::create(dir_, id_, err);
+    ASSERT_TRUE(f);
+    // Chunks 0 and 2 were received before the interruption.
+    ASSERT_EQ(f->write_at(0, {data.data(), kChunkSize}), FileError::kOk);
+    ASSERT_EQ(f->write_at(2ull * kChunkSize, {data.data() + 2 * kChunkSize, kChunkSize}),
+              FileError::kOk);
+    // The program stops: the transfer is interrupted, the file stays. (In the
+    // engine the record keeps it; here we stop the destructor deleting it.)
+    ASSERT_TRUE(fs::exists(f->temp_path()));
+    fs::copy_file(f->temp_path(), dir_ / "keep");
+  }
+  fs::rename(dir_ / "keep", dir_ / temp_file_name(id_));
+
+  FileError err{};
+  auto f = IncomingFile::reopen(dir_, id_, data.size(), err);
+  ASSERT_TRUE(f) << to_string(err);
+  const auto present = present_chunks(*f, leaves, data.size(), 0, 4, err);
+  ASSERT_EQ(err, FileError::kOk);
+  EXPECT_EQ(present, (std::vector<bool>{true, false, true, false}));
+  EXPECT_EQ(present_chunks(*f, leaves, data.size(), 2, 2, err), (std::vector<bool>{true, false}));
+
+  // Write the rest and finish as usual.
+  ASSERT_EQ(f->write_at(kChunkSize, {data.data() + kChunkSize, kChunkSize}), FileError::kOk);
+  ASSERT_EQ(f->write_at(3ull * kChunkSize, {data.data() + 3 * kChunkSize, 100}), FileError::kOk);
+  EXPECT_EQ(present_chunks(*f, leaves, data.size(), 0, 4, err),
+            (std::vector<bool>{true, true, true, true}));
+  fs::path final_path;
+  ASSERT_EQ(f->finish("out.bin", final_path), FileError::kOk);
+  EXPECT_EQ(read(final_path), data);
+}
+
+TEST_F(FileIoTest, F6_ModifiedChunkIsNotPresent) {
+  auto data = pattern(2 * kChunkSize);
+  const auto leaves = leaves_of(data);
+  data[kChunkSize + 7] ^= 0xFF;  // someone changed chunk 1 on disk
+  write(dir_ / temp_file_name(id_), data);
+  FileError err{};
+  auto f = IncomingFile::reopen(dir_, id_, data.size(), err);
+  ASSERT_TRUE(f);
+  EXPECT_EQ(present_chunks(*f, leaves, data.size(), 0, 2, err), (std::vector<bool>{true, false}));
+}
+
+TEST_F(FileIoTest, F6_LongerFileIsCutToTheOfferedSize) {
+  const auto data = pattern(kChunkSize + 10);
+  auto longer = data;
+  longer.insert(longer.end(), 5000, 0x41);  // appended junk
+  write(dir_ / temp_file_name(id_), longer);
+  FileError err{};
+  auto f = IncomingFile::reopen(dir_, id_, data.size(), err);
+  ASSERT_TRUE(f);
+  EXPECT_EQ(fs::file_size(dir_ / temp_file_name(id_)), data.size());
+  EXPECT_EQ(present_chunks(*f, leaves_of(data), data.size(), 0, 2, err),
+            (std::vector<bool>{true, true}));
+}
+
+TEST_F(FileIoTest, ReopenWithoutAFile) {
+  FileError err{};
+  EXPECT_FALSE(IncomingFile::reopen(dir_, id_, 10, err));
+  EXPECT_EQ(err, FileError::kNotFound);
+}
+
+TEST_F(FileIoTest, F6_DirectoryInsteadOfAPartialFileIsRefused) {
+  fs::create_directory(dir_ / temp_file_name(id_));
+  FileError err{};
+  EXPECT_FALSE(IncomingFile::reopen(dir_, id_, 10, err));
+  EXPECT_NE(err, FileError::kOk);
+  EXPECT_TRUE(fs::exists(dir_ / temp_file_name(id_)));  // never deleted through reopen
+}
+
+#ifndef _WIN32
+TEST_F(FileIoTest, F6_SymlinkIsNotFollowed) {
+  const auto target = dir_ / "victim.txt";
+  write(target, {1, 2, 3});
+  fs::create_symlink(target, dir_ / temp_file_name(id_));
+  FileError err{};
+  EXPECT_FALSE(IncomingFile::reopen(dir_, id_, 1, err));
+  EXPECT_EQ(err, FileError::kNotRegular);
+  EXPECT_EQ(read(target), (std::vector<std::uint8_t>{1, 2, 3}));  // untouched, not cut
+  EXPECT_TRUE(remove_partial(dir_, id_));
+  EXPECT_FALSE(fs::is_symlink(dir_ / temp_file_name(id_)));
+  EXPECT_TRUE(fs::exists(target));  // the link went, not its target
+}
+#endif
+
+TEST_F(FileIoTest, F6_HardLinkIsRefused) {
+  const auto other = dir_ / "other.txt";
+  write(other, {1, 2, 3, 4});
+  std::error_code ec;
+  fs::create_hard_link(other, dir_ / temp_file_name(id_), ec);
+  if (ec) GTEST_SKIP() << "no hard links here: " << ec.message();
+  FileError err{};
+  EXPECT_FALSE(IncomingFile::reopen(dir_, id_, 2, err));
+  EXPECT_EQ(err, FileError::kNotRegular);
+  EXPECT_EQ(read(other), (std::vector<std::uint8_t>{1, 2, 3, 4}));  // not cut to 2 bytes
+}
+
+TEST_F(FileIoTest, RemovePartial) {
+  write(dir_ / temp_file_name(id_), {1});
+  EXPECT_TRUE(remove_partial(dir_, id_));
+  EXPECT_FALSE(fs::exists(dir_ / temp_file_name(id_)));
+  EXPECT_TRUE(remove_partial(dir_, id_));  // nothing left: still fine
+}
+
 }  // namespace
 }  // namespace twolink::transfer

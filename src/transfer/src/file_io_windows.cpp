@@ -71,8 +71,8 @@ std::optional<IncomingFile> IncomingFile::create(const std::filesystem::path& di
   auto impl = std::make_unique<Impl>();
   impl->dir = dir;
   impl->temp = dir / temp_file_name(id);
-  impl->handle = CreateFileW(impl->temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL, nullptr);
+  impl->handle = CreateFileW(impl->temp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (impl->handle == INVALID_HANDLE_VALUE) {
     error = FileError::kIoError;
     return std::nullopt;
@@ -81,7 +81,74 @@ std::optional<IncomingFile> IncomingFile::create(const std::filesystem::path& di
   return IncomingFile(std::move(impl));
 }
 
+std::optional<IncomingFile> IncomingFile::reopen(const std::filesystem::path& dir,
+                                                 const TransferId& id, std::uint64_t size,
+                                                 FileError& error) {
+  auto impl = std::make_unique<Impl>();
+  impl->dir = dir;
+  impl->temp = dir / temp_file_name(id);
+  // FILE_FLAG_OPEN_REPARSE_POINT opens a symbolic link or junction itself, so
+  // the check below sees it instead of following it.
+  impl->handle = CreateFileW(impl->temp.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                             OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (impl->handle == INVALID_HANDLE_VALUE) {
+    const DWORD err = GetLastError();
+    error = (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) ? FileError::kNotFound
+                                                                          : FileError::kIoError;
+    impl->owned = false;
+    return std::nullopt;
+  }
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileType(impl->handle) != FILE_TYPE_DISK ||
+      !GetFileInformationByHandle(impl->handle, &info) ||
+      (info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) != 0 ||
+      info.nNumberOfLinks != 1) {
+    CloseHandle(std::exchange(impl->handle, INVALID_HANDLE_VALUE));
+    impl->owned = false;  // not ours: never delete it through this object
+    error = FileError::kNotRegular;
+    return std::nullopt;
+  }
+  const std::uint64_t current =
+      (static_cast<std::uint64_t>(info.nFileSizeHigh) << 32) | info.nFileSizeLow;
+  if (current > size) {
+    FILE_END_OF_FILE_INFO eof{};
+    eof.EndOfFile.QuadPart = static_cast<LONGLONG>(size);
+    if (!SetFileInformationByHandle(impl->handle, FileEndOfFileInfo, &eof, sizeof eof)) {
+      CloseHandle(std::exchange(impl->handle, INVALID_HANDLE_VALUE));
+      impl->owned = false;
+      error = FileError::kIoError;
+      return std::nullopt;
+    }
+  }
+  error = FileError::kOk;
+  return IncomingFile(std::move(impl));
+}
+
 const std::filesystem::path& IncomingFile::temp_path() const noexcept { return impl_->temp; }
+
+FileError IncomingFile::read_at(std::uint64_t offset, std::span<std::uint8_t> out,
+                                std::size_t& got) {
+  got = 0;
+  if (!impl_ || impl_->handle == INVALID_HANDLE_VALUE) return FileError::kIoError;
+  while (got < out.size()) {
+    OVERLAPPED ov = at(offset + got);
+    const DWORD want = static_cast<DWORD>(std::min<std::size_t>(out.size() - got, kMaxIo));
+    DWORD n = 0;
+    if (!ReadFile(impl_->handle, out.data() + got, want, &n, &ov)) {
+      if (GetLastError() == ERROR_HANDLE_EOF) break;
+      return FileError::kIoError;
+    }
+    if (n == 0) break;  // end of file
+    got += n;
+  }
+  return FileError::kOk;
+}
+
+bool remove_partial(const std::filesystem::path& dir, const TransferId& id) noexcept {
+  const auto path = dir / temp_file_name(id);
+  // DeleteFileW removes a symbolic link itself, never its target.
+  return DeleteFileW(path.c_str()) != 0 || GetLastError() == ERROR_FILE_NOT_FOUND;
+}
 
 FileError IncomingFile::write_at(std::uint64_t offset, std::span<const std::uint8_t> data) {
   if (!impl_ || impl_->handle == INVALID_HANDLE_VALUE) return FileError::kIoError;

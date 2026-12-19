@@ -79,7 +79,7 @@ std::optional<IncomingFile> IncomingFile::create(const std::filesystem::path& di
   auto impl = std::make_unique<Impl>();
   impl->dir = dir;
   impl->temp = dir / temp_file_name(id);
-  impl->fd = ::open(impl->temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+  impl->fd = ::open(impl->temp.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (impl->fd < 0) {
     error = FileError::kIoError;
     return std::nullopt;
@@ -88,7 +88,60 @@ std::optional<IncomingFile> IncomingFile::create(const std::filesystem::path& di
   return IncomingFile(std::move(impl));
 }
 
+std::optional<IncomingFile> IncomingFile::reopen(const std::filesystem::path& dir,
+                                                 const TransferId& id, std::uint64_t size,
+                                                 FileError& error) {
+  auto impl = std::make_unique<Impl>();
+  impl->dir = dir;
+  impl->temp = dir / temp_file_name(id);
+  // O_NOFOLLOW: a symbolic link fails with ELOOP. O_NONBLOCK: a FIFO does not hang.
+  impl->fd = ::open(impl->temp.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK | O_NOCTTY);
+  if (impl->fd < 0) {
+    error = errno == ENOENT ? FileError::kNotFound
+            : errno == ELOOP ? FileError::kNotRegular
+                             : FileError::kIoError;
+    return std::nullopt;
+  }
+  struct stat st {};
+  if (::fstat(impl->fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+      st.st_uid != ::geteuid()) {
+    ::close(std::exchange(impl->fd, -1));
+    impl->owned = false;  // not ours: never delete it through this object
+    error = FileError::kNotRegular;
+    return std::nullopt;
+  }
+  if (static_cast<std::uint64_t>(st.st_size) > size &&
+      ::ftruncate(impl->fd, static_cast<off_t>(size)) != 0) {
+    ::close(std::exchange(impl->fd, -1));
+    impl->owned = false;
+    error = FileError::kIoError;
+    return std::nullopt;
+  }
+  error = FileError::kOk;
+  return IncomingFile(std::move(impl));
+}
+
 const std::filesystem::path& IncomingFile::temp_path() const noexcept { return impl_->temp; }
+
+FileError IncomingFile::read_at(std::uint64_t offset, std::span<std::uint8_t> out,
+                                std::size_t& got) {
+  got = 0;
+  if (!impl_ || impl_->fd < 0) return FileError::kIoError;
+  while (got < out.size()) {
+    const ssize_t n = ::pread(impl_->fd, out.data() + got, out.size() - got,
+                              static_cast<off_t>(offset + got));
+    if (n < 0 && errno == EINTR) continue;
+    if (n < 0) return FileError::kIoError;
+    if (n == 0) break;  // end of file
+    got += static_cast<std::size_t>(n);
+  }
+  return FileError::kOk;
+}
+
+bool remove_partial(const std::filesystem::path& dir, const TransferId& id) noexcept {
+  const auto path = dir / temp_file_name(id);
+  return ::unlink(path.c_str()) == 0 || errno == ENOENT;  // unlink never follows a link
+}
 
 FileError IncomingFile::write_at(std::uint64_t offset, std::span<const std::uint8_t> data) {
   if (!impl_ || impl_->fd < 0) return FileError::kIoError;
