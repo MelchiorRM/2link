@@ -35,9 +35,14 @@ inline fs::path write_file(const fs::path& path, std::size_t size, std::uint64_t
   return path;
 }
 
+// In one read: byte by byte takes seconds per MiB under ASan.
 inline std::vector<char> read_file(const fs::path& path) {
-  std::ifstream in(path, std::ios::binary);
-  return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+  std::error_code ec;
+  const auto size = fs::file_size(path, ec);
+  if (ec) return {};
+  std::vector<char> data(static_cast<std::size_t>(size));
+  std::ifstream(path, std::ios::binary).read(data.data(), static_cast<std::streamsize>(data.size()));
+  return data;
 }
 
 // The first recorded event of this kind, or nullptr.

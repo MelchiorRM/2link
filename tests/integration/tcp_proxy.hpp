@@ -36,6 +36,12 @@ class TcpProxy {
     for (auto& c : conns_) c->close();
   }
 
+  // Aborts every open connection with a TCP reset (RST), both ways, like a
+  // router that drops its state. New connections are still accepted.
+  void reset() {
+    for (auto& c : conns_) c->abort();
+  }
+
   // Everything that went through, per direction and connection.
   [[nodiscard]] Bytes sent(bool client_to_server, std::size_t conn) const {
     if (conn >= conns_.size()) return {};
@@ -72,6 +78,13 @@ class TcpProxy {
       std::error_code ec;
       client.close(ec);
       server.close(ec);
+    }
+    void abort() {
+      std::error_code ec;
+      for (auto* s : {&client, &server}) {
+        if (s->is_open()) s->set_option(asio::socket_base::linger(true, 0), ec);  // close sends RST
+      }
+      close();
     }
   };
 
