@@ -242,9 +242,29 @@ TEST(ChatCommands, Commands) {
   EXPECT_EQ(parse_chat_line("/accept x").kind, CK::kInvalid);
   EXPECT_EQ(parse_chat_line("/accept -1").kind, CK::kInvalid);
 
+  // Interrupted transfers (spec v0.3 §3.3.7).
+  const auto drop = parse_chat_line("/cancel r2");
+  EXPECT_EQ(drop.kind, CK::kCancel);
+  EXPECT_TRUE(drop.interrupted);
+  EXPECT_EQ(drop.id, 2u);
+  EXPECT_FALSE(parse_chat_line("/cancel 2").interrupted);
+  EXPECT_EQ(parse_chat_line("/cancel r").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/cancel r0").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/cancel rx").kind, CK::kInvalid);
+  EXPECT_EQ(parse_chat_line("/accept r1").kind, CK::kInvalid);  // only /cancel takes r<n>
+
   const auto unknown = parse_chat_line("/sned file");
   EXPECT_EQ(unknown.kind, CK::kInvalid);
   EXPECT_NE(unknown.text.find("/sned"), std::string::npos);
+}
+
+TEST(ChatCommands, Age) {
+  EXPECT_EQ(format_age(0), "less than a minute");
+  EXPECT_EQ(format_age(59), "less than a minute");
+  EXPECT_EQ(format_age(60), "1 min");
+  EXPECT_EQ(format_age(3599), "59 min");
+  EXPECT_EQ(format_age(3600), "1 h");
+  EXPECT_EQ(format_age(25 * 3600), "25 h");
 }
 
 TEST(ChatCommands, Sizes) {

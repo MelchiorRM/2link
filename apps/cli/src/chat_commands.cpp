@@ -51,6 +51,11 @@ ChatCommand parse_chat_line(std::string_view line) {
   if (name == "/accept" || name == "/reject" || name == "/cancel") {
     const Kind kind = name == "/accept" ? Kind::kAccept : name == "/reject" ? Kind::kReject : Kind::kCancel;
     if (arg.empty()) return {kind, {}, std::nullopt};
+    if (kind == Kind::kCancel && (arg.front() == 'r' || arg.front() == 'R')) {
+      const auto n = parse_number(arg.substr(1));
+      if (!n) return invalid("usage: /cancel [<transfer number> | r<number>]");
+      return {kind, {}, n, true};
+    }
     const auto id = parse_number(arg);
     if (!id) return invalid("usage: " + std::string(name) + " [<transfer number>]");
     return {kind, {}, id};
@@ -63,8 +68,10 @@ std::string chat_help() {
          "  /accept [n]        accept incoming transfer n (or the only one waiting)\n"
          "  /reject [n]        decline incoming transfer n\n"
          "  /cancel [n]        stop transfer n, in either direction\n"
+         "  /cancel rn         drop interrupted transfer rn, so it does not continue\n"
          "  /transfers         list transfers and their progress\n"
-         "  /quit              leave (unfinished transfers are cancelled)\n"
+         "  /quit              leave (transfers pause and continue next time, if the\n"
+         "                     other device's 2link can resume them)\n"
          "  //text             send a message that starts with /\n";
 }
 
@@ -80,6 +87,12 @@ std::string format_size(std::uint64_t bytes) {
   char buf[32];
   std::snprintf(buf, sizeof buf, "%.1f %s", v, kUnits[u]);
   return buf;
+}
+
+std::string format_age(std::int64_t seconds) {
+  if (seconds < 60) return "less than a minute";
+  if (seconds < 3600) return std::to_string(seconds / 60) + " min";
+  return std::to_string(seconds / 3600) + " h";
 }
 
 std::string format_percent(std::uint64_t done, std::uint64_t total) {
