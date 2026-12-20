@@ -111,6 +111,7 @@ struct TransferInfo {
   std::string name;  // FILE_NAME as offered (sender's name, untrusted on receive)
   std::uint64_t size = 0;
   std::uint64_t bytes_done = 0;  // verified (receiver) or acknowledged (sender)
+  TransferId id{};
 };
 
 struct TransferEvent {
