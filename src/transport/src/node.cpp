@@ -1,5 +1,6 @@
 #include "twolink/transport/node.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <utility>
 
@@ -944,6 +945,51 @@ std::vector<transfer::TransferInfo> Node::transfers(const DeviceId& peer) const 
 std::size_t Node::preparing(const DeviceId& peer) const {
   const auto pit = peers_.find(peer);
   return pit == peers_.end() ? 0 : pit->second.hashing + pit->second.waiting.size();
+}
+
+bool Node::supports_resume(const DeviceId& peer) const {
+  const auto it = peers_.find(peer);
+  return it != peers_.end() && it->second.primary != 0 && it->second.resume;
+}
+
+std::vector<InterruptedTransfer> Node::interrupted(const DeviceId& peer) const {
+  std::vector<InterruptedTransfer> out;
+  if (settings_.store == nullptr) return out;
+  std::vector<transfer::TransferId> busy;  // running, being hashed, or waiting for the bulk
+  if (const auto it = peers_.find(peer); it != peers_.end()) {
+    for (const auto& [id, path] : it->second.outgoing) busy.push_back(id);
+    if (it->second.engine) {
+      for (const auto& t : it->second.engine->transfers()) busy.push_back(t.id);
+    }
+  }
+  for (const transfer::TransferRecord& r : settings_.store->records()) {
+    if (r.peer != peer || r.state != transfer::RecordState::kAccepted) continue;
+    if (std::find(busy.begin(), busy.end(), r.id) != busy.end()) continue;
+    InterruptedTransfer t{r, 0};
+    if (r.direction == transfer::Direction::kReceive) {
+      std::error_code ec;
+      const auto bytes =
+          std::filesystem::file_size(transfer::path_from_utf8(r.path) / transfer::temp_file_name(r.id), ec);
+      if (!ec) t.bytes_kept = static_cast<std::uint64_t>(bytes);
+    }
+    out.push_back(std::move(t));
+  }
+  std::sort(out.begin(), out.end(), [](const InterruptedTransfer& a, const InterruptedTransfer& b) {
+    return a.record.last_activity < b.record.last_activity;
+  });
+  return out;
+}
+
+bool Node::forget_interrupted(const DeviceId& peer, transfer::Direction direction,
+                              const transfer::TransferId& id) {
+  const auto list = interrupted(peer);
+  const auto it = std::find_if(list.begin(), list.end(), [&](const InterruptedTransfer& t) {
+    return t.record.direction == direction && t.record.id == id;
+  });
+  if (it == list.end()) return false;
+  if (settings_.store->remove(peer, direction, id) != transfer::StoreStatus::kOk) return false;
+  drop_partials({it->record});
+  return true;
 }
 
 bool Node::supports_transfer(const DeviceId& peer) const {
