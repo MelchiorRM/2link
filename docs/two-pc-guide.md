@@ -140,7 +140,8 @@ On both PCs, name the other device (its name or the start of its device ID):
 
 Each side finds the other through discovery, and you should see
 `Connected to "..."` within about 5 seconds. Type messages and press Enter;
-`/quit` leaves.
+`/quit` leaves. With 2link 0.3 or later on both PCs, transfers that are still
+running pause when you leave and continue the next time you connect.
 
 If discovery does not connect (WSL, or a router that blocks broadcast), point
 one side at the other directly:

@@ -81,8 +81,14 @@ Inside `chat`, send files (both devices need 2link 0.2 or later):
 /accept [n]        accept incoming transfer n (saved in Downloads, or --download-dir)
 /reject [n]        decline it
 /cancel [n]        stop a transfer in either direction
-/transfers         list transfers and their progress
+/cancel rn         drop interrupted transfer rn, so it does not continue
+/transfers         list transfers, including interrupted ones (r1, r2, ...)
 ```
+
+An interrupted transfer (lost connection, `/quit`, a restart) continues by
+itself the next time the two devices connect, within 24 hours, sending only the
+chunks that are missing. Both devices need 2link 0.3 or later for that; with an
+older one, an interrupted transfer has to be sent again.
 
 TCP port 47821 and UDP port 47820 must be reachable on the LAN. To try it on
 one machine, give each instance its own `--data-dir` and `--port`. For a full
