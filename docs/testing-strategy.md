@@ -172,17 +172,17 @@ design review, no automated test).
 
 ## 5. Reliability tests
 
-| ID | Scenario | Level | Pass criterion | Phase |
-|----|----------|-------|----------------|-------|
-| R1 | Kill the receiver at 10 %, 50 %, 99 % of a 1 GiB transfer; restart; resume | Integration, system | File completes; final hash matches; bytes re-sent ≤ one chunk per in-flight request | 3 |
-| R2 | Drop the TCP connection (reset, cable pull, Wi-Fi off) mid-transfer | System | IK reconnect and resume without user action; same criteria as R1 | 3 |
-| R3 | Sender restarts mid-transfer; same with the source file changed meanwhile | Integration | Resumes with no verified chunk re-sent; changed file not offered, user told | 3 |
-| R4 | Crash during chunk write (kill -9 with a chunk half written) | Integration | On resume the half-written chunk fails its hash and is requested again | 3 |
-| R5 | Idle peer disappears | Integration (fake clock) | Detected within `IDLE_TIMEOUT` (45 s); state `CLOSED` | 1 |
-| R6 | Both peers connect at once | Integration | Exactly one primary connection survives (spec §6.4) | 1 |
-| R7 | Rekey under load: force `REKEY` every 1 000 frames during a transfer | Integration | No decrypt failures; transfer completes | 1 |
-| R8 | Messages sent while the peer is offline | Integration | Delivered once after reconnect, in order, no duplicates | 7 |
-| R9 | Impairment matrix (5.1) | System | All transfers complete with a correct hash; no crash or hang | 3 |
+| ID | Scenario | Level | Pass criterion | Phase | Status |
+|----|----------|-------|----------------|-------|--------|
+| R1 | Kill the receiver at 10 %, 50 %, 99 % of a 1 GiB transfer; restart; resume | Integration, system | File completes; final hash matches; bytes re-sent ≤ one chunk per in-flight request | 3 | done (3.7: integration at 10/50/99 % of 8 MiB, receiver restarted after the proxy stops at an exact byte; system `kill -9` of 1 GiB in `tests/system/resume_system.py`) |
+| R2 | Drop the TCP connection (reset, cable pull, Wi-Fi off) mid-transfer | System | IK reconnect and resume without user action; same criteria as R1 | 3 | done (3.7: connection reset by the proxy; system: 100 % loss until both sides notice, 42 s, then automatic resume) |
+| R3 | Sender restarts mid-transfer; same with the source file changed meanwhile | Integration | Resumes with no verified chunk re-sent; changed file not offered, user told | 3 | done (3.5) |
+| R4 | Crash during chunk write (kill -9 with a chunk half written) | Integration | On resume the half-written chunk fails its hash and is requested again | 3 | done (3.7: half of a verified chunk zeroed, and the partial file shortened mid-chunk; each requested again) |
+| R5 | Idle peer disappears | Integration (fake clock) | Detected within `IDLE_TIMEOUT` (45 s); state `CLOSED` | 1 | done (`Connection.IdlePeerTimesOut`) |
+| R6 | Both peers connect at once | Integration | Exactly one primary connection survives (spec §6.4) | 1 | done (`CrossedPrimariesKeepTheLowerInitiator`) |
+| R7 | Rekey under load: force `REKEY` every 1 000 frames during a transfer | Integration | No decrypt failures; transfer completes | 1 | partial (rekey covered at session level; not yet under a running transfer) |
+| R8 | Messages sent while the peer is offline | Integration | Delivered once after reconnect, in order, no duplicates | 7 | planned |
+| R9 | Impairment matrix (5.1) | System | All transfers complete with a correct hash; no crash or hang | 3 | done (3.7: system matrix with real CLIs, `tc netem` in a user network namespace, no root needed; integration: four resets in one transfer) |
 
 **"Bytes re-sent"** is measured by counting `CHUNK_DATA` frames per chunk index on
 the sender; any verified chunk sent twice fails R1–R3.
