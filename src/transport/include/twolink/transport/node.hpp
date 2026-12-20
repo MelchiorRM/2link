@@ -112,6 +112,13 @@ struct TransferSettings {
   transfer::TransferStore* store = nullptr;
 };
 
+// A transfer that was interrupted and will resume when the peer is back
+// (§3.3.7): a record that is not running or being prepared.
+struct InterruptedTransfer {
+  transfer::TransferRecord record;
+  std::uint64_t bytes_kept = 0;  // receiver: size of the partial file; sender: 0 (unknown)
+};
+
 enum class SendResult : std::uint8_t {
   kStarted,       // hashing; the offer follows (or an on_transfer kFailed)
   kNotConnected,  // no established primary connection to the peer
@@ -170,6 +177,16 @@ class Node {
   // Files being hashed or waiting for the bulk connection.
   [[nodiscard]] std::size_t preparing(const identity::DeviceId& peer) const;
   [[nodiscard]] bool supports_transfer(const identity::DeviceId& peer) const;
+  // Resume (§3.3.7). Whether both sides announced TRANSFER_RESUME on the
+  // current primary connection.
+  [[nodiscard]] bool supports_resume(const identity::DeviceId& peer) const;
+  // Interrupted transfers with the peer, oldest first; works while offline.
+  [[nodiscard]] std::vector<InterruptedTransfer> interrupted(const identity::DeviceId& peer) const;
+  // Drops one for good: its record, and the partial file on the receiver. The
+  // sender will not offer it again; if the peer offers it again, the user is
+  // asked as for a new file. False if there is no such interrupted transfer.
+  bool forget_interrupted(const identity::DeviceId& peer, transfer::Direction direction,
+                          const transfer::TransferId& id);
   void disconnect(const identity::DeviceId& peer);
 
   [[nodiscard]] bool connected(const identity::DeviceId& peer) const;

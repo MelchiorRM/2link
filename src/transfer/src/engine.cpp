@@ -811,7 +811,8 @@ std::vector<TransferEvent> Engine::take_events() { return std::exchange(events_,
 std::vector<TransferInfo> Engine::transfers() const {
   std::vector<TransferInfo> out;
   for (const auto& [id, t] : transfers_) {
-    out.push_back(TransferInfo{id, t->dir, t->state, t->offer.name, t->offer.size, t->bytes_done});
+    out.push_back(
+        TransferInfo{id, t->dir, t->state, t->offer.name, t->offer.size, t->bytes_done, t->offer.id});
   }
   return out;
 }

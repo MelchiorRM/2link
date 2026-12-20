@@ -714,11 +714,13 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
   };
   // When data started moving: the sender's ACCEPT, or our /accept.
   std::map<std::uint32_t, std::chrono::steady_clock::time_point> started;
-  auto took = [&](std::uint32_t id, std::uint64_t size) {
+  auto took = [&](std::uint32_t id, std::uint64_t size, bool resumed) {
     const auto it = started.find(id);
     if (it == started.end()) return std::string{};
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - it->second).count();
     started.erase(it);
+    // A resumed transfer moved only the missing part this time: no speed.
+    if (resumed) return ": " + format_size(size) + ", resumed, last part in " + format_duration(secs);
     return ": " + format_size(size) + " in " + format_duration(secs) + ", " + format_rate(size, secs);
   };
 
@@ -737,22 +739,29 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         return;
       case K::kAccepted:
         started[e.stream_id] = std::chrono::steady_clock::now();
-        out << "(" << file << " accepted, sending)" << std::endl;
+        if (e.resumed) {  // offered again after an interruption (§3.3.7)
+          out << "(" << file << " resuming, sending what is missing)" << std::endl;
+        } else {
+          out << "(" << file << " accepted, sending)" << std::endl;
+        }
         return;
       case K::kCompleted:
         if (e.direction == transfer::Direction::kReceive && e.final_path.empty()) {
           started.erase(e.stream_id);  // offered again after we finished it (§3.3.7)
           out << "(" << file << " was already received)" << std::endl;
         } else if (e.direction == transfer::Direction::kReceive) {
-          out << "(received " << file << took(e.stream_id, e.size) << "; saved as " << printable(e.final_path)
+          out << "(received " << file << took(e.stream_id, e.size, e.resumed) << "; saved as " << printable(e.final_path)
               << ")" << std::endl;
         } else {
-          out << "(sent " << file << took(e.stream_id, e.size) << ")" << std::endl;
+          out << "(sent " << file << took(e.stream_id, e.size, e.resumed) << ")" << std::endl;
         }
         return;
       case K::kFailed:
         started.erase(e.stream_id);
-        if (e.stream_id == 0) {  // failed before it was offered
+        if (e.resumable) {  // kept: it continues on the next connection (§3.3.7)
+          const std::string what = e.stream_id == 0 ? "\"" + printable(e.name) + "\"" : file;
+          out << "(" << what << " interrupted; it continues when \"" << name << "\" is back)" << std::endl;
+        } else if (e.stream_id == 0) {  // failed before it was offered
           out << "(\"" << printable(e.name) << "\" not sent: " << failure_text(e) << ")" << std::endl;
         } else {
           out << "(" << file << " " << ending_text(e) << ")" << std::endl;
@@ -807,7 +816,13 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         quitting = true;
         retry.cancel();
         progress.cancel();
-        for (const auto& t : s.node().transfers(peer)) static_cast<void>(s.node().cancel_transfer(peer, t.stream_id));
+        if (s.node().supports_resume(peer)) {
+          // §3.3.7: leaving interrupts transfers instead of cancelling them.
+          const std::size_t open = s.node().transfers(peer).size() + s.node().preparing(peer);
+          if (open != 0) out << "(" << open << " transfer(s) paused; they continue the next time you connect)" << std::endl;
+        } else {
+          for (const auto& t : s.node().transfers(peer)) static_cast<void>(s.node().cancel_transfer(peer, t.stream_id));
+        }
         s.node().disconnect(peer);
         s.finish(kExitOk, 300ms);
         return;
@@ -848,6 +863,20 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
         return;
       }
       case K::kCancel: {
+        if (c.interrupted) {  // /cancel rN: an interrupted transfer, also while offline
+          const auto list = s.node().interrupted(peer);
+          if (!c.id || *c.id > list.size()) {
+            out << "(no interrupted transfer r" << c.id.value_or(0) << "; see /transfers)" << std::endl;
+            return;
+          }
+          const auto& r = list[*c.id - 1].record;
+          if (s.node().forget_interrupted(peer, r.direction, r.id)) {
+            out << "(\"" << printable(r.name) << "\" dropped; it will not continue)" << std::endl;
+          } else {
+            out << "(could not drop \"" << printable(r.name) << "\")" << std::endl;
+          }
+          return;
+        }
         const auto id = pick(c.id, false, "/cancel");
         if (id && !s.node().cancel_transfer(peer, *id)) out << "(no transfer #" << *id << ")" << std::endl;
         return;
@@ -855,18 +884,35 @@ int cmd_chat(const std::string& query, const Options& opts, std::ostream& out, s
       case K::kTransfers: {
         const auto all = s.node().transfers(peer);
         const std::size_t preparing = s.node().preparing(peer);
-        if (all.empty() && preparing == 0) out << "(no transfers)\n";
+        const auto paused = s.node().interrupted(peer);
+        if (all.empty() && preparing == 0 && paused.empty()) out << "(no transfers)\n";
         for (const auto& t : all) {
           out << "  #" << t.stream_id << (t.direction == transfer::Direction::kSend ? "  to    " : "  from  ")
               << "\"" << printable(t.name) << "\"  " << format_size(t.size) << "  "
               << format_percent(t.bytes_done, t.size) << "  " << state_text(t) << "\n";
         }
         if (preparing != 0) out << "  " << preparing << " file(s) being prepared\n";
+        const auto now = transfer::unix_seconds(std::chrono::system_clock::now());
+        for (std::size_t i = 0; i < paused.size(); ++i) {
+          const auto& r = paused[i].record;
+          const bool sending = r.direction == transfer::Direction::kSend;
+          out << "  r" << (i + 1) << (sending ? "  to    " : "  from  ") << "\"" << printable(r.name) << "\"  "
+              << format_size(r.size) << "  interrupted " << format_age(now - r.last_activity) << " ago";
+          if (!sending) out << ", " << format_size(paused[i].bytes_kept) << " kept";
+          out << "\n";
+        }
+        if (!paused.empty()) {
+          out << "  (interrupted transfers continue when connected; /cancel r<n> drops one)\n";
+        }
         out << std::flush;
         return;
       }
     }
   };
+  if (const auto paused = s.node().interrupted(peer); !paused.empty()) {
+    out << "(" << paused.size() << " interrupted transfer(s) with \"" << name
+        << "\" continue when connected; /transfers lists them)" << std::endl;
+  }
   try_connect();
   read_stdin(s.io(), [&](std::optional<std::string> line) { s.on_input(std::move(line)); });
   return s.run();

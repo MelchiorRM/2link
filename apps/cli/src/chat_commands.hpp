@@ -2,6 +2,7 @@
 
 // What the user types in `2link chat`: messages and slash commands
 // (/send, /accept, /reject, /cancel, /transfers, /help, /quit).
+// "/cancel r2" drops interrupted transfer r2 (spec v0.3 §3.3.7).
 
 #include <cstdint>
 #include <optional>
@@ -25,6 +26,7 @@ struct ChatCommand {
   Kind kind = Kind::kMessage;
   std::string text;
   std::optional<std::uint32_t> id;
+  bool interrupted = false;  // /cancel rN: `id` is N, an interrupted transfer
 };
 
 [[nodiscard]] ChatCommand parse_chat_line(std::string_view line);
@@ -33,6 +35,9 @@ struct ChatCommand {
 
 // "512 B", "3.2 KiB", "1.5 MiB", "2.0 GiB".
 [[nodiscard]] std::string format_size(std::uint64_t bytes);
+
+// "less than a minute", "12 min", "3 h" (rounded down).
+[[nodiscard]] std::string format_age(std::int64_t seconds);
 
 // "45%" of `done` out of `total` (an empty file is 100%).
 [[nodiscard]] std::string format_percent(std::uint64_t done, std::uint64_t total);

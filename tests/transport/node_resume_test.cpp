@@ -179,6 +179,66 @@ TEST_F(ResumeTest, F17_PeerWithoutResumeEndsTransfersAsBefore) {
   EXPECT_FALSE(has_record(a, b.id(), Direction::kReceive));  // no record: b cannot repeat
 }
 
+TEST_F(ResumeTest, InterruptedTransfersAreListedWhileOffline) {
+  TestNode a(io_, "alpha");
+  TestNode b(io_, "beta");
+  EXPECT_TRUE(a.node->interrupted(b.id()).empty());
+  start_and_interrupt(a, b, 12 * kChunk, 3 * kChunk);
+  EXPECT_FALSE(a.node->supports_resume(b.id()));  // offline now
+  ASSERT_TRUE(run_until([&] { return !b.node->interrupted(a.id()).empty(); }));
+
+  const auto in = a.node->interrupted(b.id());
+  ASSERT_EQ(in.size(), 1u);
+  EXPECT_EQ(in[0].record.direction, Direction::kReceive);
+  EXPECT_EQ(in[0].record.name, "movie.bin");
+  EXPECT_GE(in[0].bytes_kept, 3 * kChunk);
+  const auto out = b.node->interrupted(a.id());
+  ASSERT_EQ(out.size(), 1u);
+  EXPECT_EQ(out[0].record.direction, Direction::kSend);
+  EXPECT_EQ(out[0].bytes_kept, 0u);
+
+  // Connected again and resuming: not listed as interrupted any more.
+  ASSERT_TRUE(b.node->reconnect(a.id(), a.endpoint()));
+  ASSERT_TRUE(run_until([&] { return find_event(a, Kind::kCompleted) != nullptr; }, 20s));
+  EXPECT_TRUE(a.node->supports_resume(b.id()));
+  EXPECT_TRUE(a.node->interrupted(b.id()).empty());
+  EXPECT_TRUE(b.node->interrupted(a.id()).empty());
+}
+
+TEST_F(ResumeTest, ForgettingOnTheReceiverMeansTheUserIsAskedAgain) {
+  TestNode a(io_, "alpha");
+  TestNode b(io_, "beta");
+  start_and_interrupt(a, b, 12 * kChunk, 3 * kChunk);
+  const auto in = a.node->interrupted(b.id());
+  ASSERT_EQ(in.size(), 1u);
+  ASSERT_TRUE(a.node->forget_interrupted(b.id(), Direction::kReceive, in[0].record.id));
+  EXPECT_FALSE(a.node->forget_interrupted(b.id(), Direction::kReceive, in[0].record.id));  // gone
+  EXPECT_EQ(partial_files(a.dir / "downloads"), 0u);
+  EXPECT_TRUE(a.node->interrupted(b.id()).empty());
+
+  ASSERT_TRUE(b.node->reconnect(a.id(), a.endpoint()));
+  ASSERT_TRUE(run_until([&] { return count(a, Kind::kOffered) == 2; }));  // a new offer
+  EXPECT_EQ(find_event(a, Kind::kResumed), nullptr);
+}
+
+TEST_F(ResumeTest, ForgettingOnTheSenderStopsTheRepeatedOffer) {
+  TestNode a(io_, "alpha");
+  TestNode b(io_, "beta");
+  start_and_interrupt(a, b, 12 * kChunk, 3 * kChunk);
+  ASSERT_TRUE(run_until([&] { return !b.node->interrupted(a.id()).empty(); }));
+  const auto out = b.node->interrupted(a.id());
+  ASSERT_TRUE(b.node->forget_interrupted(a.id(), Direction::kSend, out[0].record.id));
+  EXPECT_FALSE(has_record(b, a.id(), Direction::kSend));
+
+  ASSERT_TRUE(b.node->reconnect(a.id(), a.endpoint()));
+  ASSERT_TRUE(run_until([&] { return a.node->connected(b.id()); }));
+  settle();
+  EXPECT_EQ(find_event(a, Kind::kResumed), nullptr);
+  EXPECT_EQ(count(a, Kind::kOffered), 1u);
+  // a still waits for it until the record expires (it cannot know).
+  EXPECT_EQ(a.node->interrupted(b.id()).size(), 1u);
+}
+
 // Records written as if by an earlier run of the program.
 class StoredRecords : public ResumeTest {
  protected:
